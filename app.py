@@ -345,6 +345,17 @@ async def status_endpoint() -> JSONResponse:
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
+@app.middleware("http")
+async def _revalidate_static(request: Request, call_next: Callable) -> Response:
+    # Sans ca, le navigateur garde un ancien style.css apres une mise a jour d'Omega et la page
+    # s'affiche cassee (nouveau HTML + ancien CSS). no-cache = revalidation par ETag, pas de
+    # retelechargement si rien n'a change.
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 @app.get("/", dependencies=[Depends(require_local_host)])
 async def index() -> HTMLResponse:
     # Le token anti-CSRF est injecte dans la page. Une page tierce ne peut pas lire cette

@@ -52,7 +52,10 @@ set OMEGA_WIDTH=1280
 set OMEGA_HEIGHT=720
 
 echo [INFO] Ouverture d'Omega dans une fenetre %OMEGA_WIDTH%x%OMEGA_HEIGHT% ...
-start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process msedge -ArgumentList '--app=http://127.0.0.1:8000','--window-size=%OMEGA_WIDTH%,%OMEGA_HEIGHT%'"
+rem Profil Edge dedie : sinon Edge, deja ouvert, reutilise son process et ignore la taille.
+rem Hors du depot et hors OneDrive. L'autorisation micro est a donner une fois dans ce profil.
+set OMEGA_EDGE_PROFILE=%LOCALAPPDATA%\Omega\edge-profile
+start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process msedge -ArgumentList '--app=http://127.0.0.1:8000','--window-size=%OMEGA_WIDTH%,%OMEGA_HEIGHT%','--user-data-dir=%OMEGA_EDGE_PROFILE%','--no-first-run'"
 
 rem Lancer le serveur (Ctrl+C pour l'arreter).
 echo [INFO] Demarrage d'Omega sur http://127.0.0.1:8000 ^(Ctrl+C pour arreter^)...
