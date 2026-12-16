@@ -142,7 +142,9 @@ def _pc_argv(session_id: str | None) -> list[str]:
 
 
 def _vps_argv(session_id: str | None) -> list[str]:
-    parts = ["cd", shlex.quote(VPS_WORKDIR), "&&", shlex.quote(VPS_CLAUDE_BIN), *STREAM_FLAGS]
+    # Claude tourne en root sur le VPS : sans IS_SANDBOX=1, Claude Code refuse bypassPermissions.  # MODIFIÉ
+    sandbox = ["IS_SANDBOX=1"] if VPS_PERMISSION_MODE == "bypassPermissions" else []  # MODIFIÉ
+    parts = ["cd", shlex.quote(VPS_WORKDIR), "&&", *sandbox, shlex.quote(VPS_CLAUDE_BIN), *STREAM_FLAGS]  # MODIFIÉ
     if session_id := _checked_session(session_id):
         parts += ["--resume", shlex.quote(session_id)]
     if VOICE_PROMPT:

@@ -70,7 +70,8 @@ cp1252), l'app force déjà l'UTF-8 ; en complément tu peux lancer `set PYTHONU
 
 **Attention** : `VPS_PERMISSION_MODE=bypassPermissions` donne à la voix un accès
 root total au VPS (toute phrase mal transcrite ou détournée peut exécuter des
-commandes). À éviter sauf besoin explicite.
+commandes). À éviter sauf besoin explicite. Comme Claude tourne en root, Omega ajoute alors
+`IS_SANDBOX=1` à la commande, sans quoi Claude Code refuse ce mode.
 
 ## Conversation continue
 
