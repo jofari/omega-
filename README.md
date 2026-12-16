@@ -1,15 +1,16 @@
 # Omega — Assistant vocal personnel (MVP)
 
-Assistant vocal local (thème violet, style Jarvis) qui relie une boucle voix
-(Whisper local -> Claude Code sur ton VPS via SSH -> edge-tts) et un cockpit
-affichant l'état réel de la conversation et des métriques disponibles.
+Assistant vocal local (thème violet, style Jarvis) : voix -> Claude Code -> edge-tts.
+Tu choisis à quel Claude tu parles : **PC** (Claude Code lancé sur ce PC) ou **VPS**
+(Claude Code sur le VPS via SSH). Chaque cible garde sa propre conversation. La page
+affiche ton abonnement Claude (Pro, Max...) pour la cible choisie.
 
 ## Flux
 
 1. Clic sur le bouton : la voix est transcrite par le navigateur (en ligne) ; Whisper
    local (`POST /stt`) sert de secours.
-2. Le texte part en SSH vers le VPS (`POST /chat`) : un appel
-   `claude -p --resume <session>` par message.
+2. Le texte part vers la cible choisie (`POST /chat`, `target` = `pc` ou `vps`) : une
+   session `claude -p --resume <session>` persistante par cible.
 3. La réponse arrive en streaming et est lue à voix haute phrase par phrase
    (`POST /tts`, edge-tts).
 4. Une fois la lecture terminée (ou en erreur), le texte transcrit et la réponse
@@ -45,7 +46,7 @@ affichant l'état réel de la conversation et des métriques disponibles.
    uvicorn app:app --host 127.0.0.1 --port 8000
    ```
    Le modèle Whisper est pré-chargé en arrière-plan au démarrage (premier lancement :
-   téléchargement du modèle `small`, ~500 Mo) ; le cockpit affiche « chargement » puis « prêt ».
+   téléchargement du modèle `small`, ~500 Mo).
 6. Ouvrir `http://127.0.0.1:8000/` dans le navigateur.
 
 Si des accents s'affichent mal ou provoquent une erreur dans la console (encodage
@@ -60,6 +61,11 @@ cp1252), l'app force déjà l'UTF-8 ; en complément tu peux lancer `set PYTHONU
 | `VPS_CLAUDE_BIN` | Chemin de Claude Code sur le VPS (ex. `/root/.local/bin/claude`) |
 | `VPS_WORKDIR` | Dossier de travail de Claude sur le VPS |
 | `VPS_PERMISSION_MODE` | Mode de permissions passé à Claude. Vide = réglages du VPS |
+| `PC_CLAUDE_BIN` | Claude Code du PC. Vide = `claude` du PATH |
+| `PC_WORKDIR` | Dossier de travail de Claude sur le PC (défaut : dossier utilisateur) |
+| `PC_PERMISSION_MODE` | Mode de permissions côté PC. Vide = réglages du PC |
+| `VOICE_PROMPT` | Consigne « réponds à l'oral » (`none` = désactivée) |
+| `PLAN_CACHE_TTL` | Cache de l'abonnement affiché, en secondes (défaut 600) |
 | `CLAUDE_REPLY_TIMEOUT` | Délai maximal d'attente d'une réponse, en secondes |
 
 **Attention** : `VPS_PERMISSION_MODE=bypassPermissions` donne à la voix un accès
@@ -69,9 +75,8 @@ commandes). À éviter sauf besoin explicite.
 ## Conversation continue
 
 La conversation se poursuit d'un message à l'autre : l'identifiant de session
-Claude est persisté dans `vps_session.json`. Supprimer ce fichier démarre une
-nouvelle conversation. Le cockpit affiche l'identifiant court de la session et
-le coût du dernier échange quand il est connu.
+Claude est persisté dans `pc_session.json` et `vps_session.json`. Supprimer l'un
+de ces fichiers démarre une nouvelle conversation pour la cible correspondante.
 
 ## Lancement Windows (start.bat)
 
@@ -109,20 +114,18 @@ bien plus précise que Whisper).
 2. La réponse de Claude est lue phrase par phrase, dès que la première phrase arrive
    (la suivante est synthétisée pendant la lecture de la précédente). Cliquer pendant
    la lecture la coupe et relance l'écoute.
-3. L'indicateur d'état en haut à droite montre l'étape (j'écoute / je transcris /
-   en réflexion (Claude VPS) / je réponds). Une fois la lecture finie, l'échange
-   est effacé de l'écran.
-4. Le panneau « Cockpit » affiche le moteur de reconnaissance actif, l'état du VPS,
-   la session, le coût du dernier échange, la file d'attente, l'état de Whisper
-   et les métriques disponibles (Claude Code, OpenRouter).
+3. Le sélecteur **PC | VPS** choisit le Claude à qui parler (choix mémorisé). Le
+   point vert indique que la session de la cible est ouverte ; le badge en haut à
+   droite donne l'abonnement de la cible. Une fois la lecture finie, l'échange est
+   effacé de l'écran.
 
 ### Reconnaissance vocale
 
 - **Navigateur (Chrome / Edge)** : Web Speech API. **L'audio part chez Google (Chrome)
-  ou Microsoft (Edge)** pour être transcrit. Cockpit : « navigateur (en ligne) ».
+  ou Microsoft (Edge)** pour être transcrit.
 - **Whisper local (secours)** : utilisé si le navigateur n'a pas la Web Speech API
   (ex. Firefox). Un clic lance l'enregistrement, qui s'arrête après ~1,2 s de silence
-  (plafond 30 s), puis `POST /stt`. Cockpit : « Whisper local (secours) ».
+  (plafond 30 s), puis `POST /stt`.
 
 ### Style oral des réponses
 
@@ -131,17 +134,14 @@ règle `VPS_VOICE_PROMPT` dans `.env`.
 
 ## Dégradation sans configuration
 
-- Si le VPS n'est pas configuré, l'app démarre normalement, le cockpit affiche
-  « non configuré » et `/chat` renvoie une erreur JSON explicite.
-- Si `OPENROUTER_API_KEY` est absent, le cockpit affiche « à configurer » pour
-  cette métrique (jamais un chiffre inventé).
-- Les métriques de `/status` sont calculées hors de l'event loop et mises en cache
-  (`STATUS_CACHE_TTL`, 30 s) ; une métrique en échec est affichée en erreur sans
-  faire tomber les autres.
+- Une cible non configurée (pas de `VPS_HOST`, ou `claude` introuvable sur le PC)
+  est grisée dans le sélecteur et `/chat` renvoie une erreur JSON explicite.
+- L'abonnement est lu par `claude auth status` (en local, ou en SSH pour le VPS),
+  hors de l'event loop et en cache (`PLAN_CACHE_TTL`).
 
 ## Sécurité (accès local uniquement)
 
-Claude exécute de vraies actions sur le VPS, donc `/chat`, `/stt` et `/tts`
+Claude exécute de vraies actions sur le PC et le VPS, donc `/chat`, `/stt` et `/tts`
 refusent (403) toute requête qui ne vient pas de la page Omega elle-même :
 
 - le header `Host` doit être local (`127.0.0.1`, `localhost`, `::1`), ce qui bloque le
@@ -161,7 +161,8 @@ Le `.env` est exclu de git par le `.gitignore`.
 ```
 omega/
   app.py              FastAPI : routes /stt /tts /chat /status + fichiers statiques,
-                      garde anti-CSRF, warm-up Whisper, cache des métriques
+                      garde anti-CSRF, warm-up Whisper, abonnement en cache
+  bridge.py           sessions Claude Code persistantes : cible PC (local) et VPS (SSH)
   static/index.html   UI violette Omega
   static/style.css
   static/app.js       clic unique, Web Speech API (+ secours WAV/silence), /chat en
@@ -171,7 +172,7 @@ omega/
   config.py           chemins, chargement .env (jamais de crash sur config incomplète)
   requirements.txt    dépendances figées (pip freeze)
   .env.example        variables à renseigner
-  vps_session.json    id de session Claude (créé à l'usage)
+  *_session.json      id de session Claude par cible (créés à l'usage)
 ```
 
 ## Lancement exact (rappel)

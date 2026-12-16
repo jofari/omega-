@@ -1,19 +1,13 @@
-// Omega — logique frontend : ecoute en clic unique, STT -> chat (streaming) -> TTS phrase par phrase, cockpit.
+// Omega — logique frontend : ecoute en clic unique, STT -> chat (streaming) -> TTS phrase par phrase,
+// choix de la cible Claude (PC local ou VPS).
 
 const talkBtn = document.getElementById("talk-btn");
-const talkBtnLabel = document.getElementById("talk-btn-label");
-const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
+const planEl = document.getElementById("plan");
+const exchangeEl = document.getElementById("exchange");
 const lastUserEl = document.getElementById("last-user");
 const lastReplyEl = document.getElementById("last-reply");
-const metricVps = document.getElementById("metric-vps");
-const metricSession = document.getElementById("metric-session");
-const metricCost = document.getElementById("metric-cost");
-const metricQueue = document.getElementById("metric-queue");
-const metricEngine = document.getElementById("metric-engine");
-const metricStt = document.getElementById("metric-stt");
-const metricClaude = document.getElementById("metric-claude");
-const metricOpenrouter = document.getElementById("metric-openrouter");
+const targetBtns = Array.from(document.querySelectorAll(".target"));
 const ttsAudio = document.getElementById("tts-audio");
 
 const SPEECH_LANG = "fr-FR";
@@ -23,13 +17,12 @@ const SILENCE_RMS_THRESHOLD = 0.015; // en dessous : silence (PCM float, -1..1)
 const SILENCE_STOP_MS = 1200; // silence apres la voix qui declenche l'envoi
 const NO_VOICE_TIMEOUT_MS = 8000; // aucune voix detectee : on abandonne
 const MAX_RECORD_MS = 30000; // plafond d'un enregistrement
-const SESSION_ID_SHORT = 8;
 const STATUS_POLL_MS = 5000;
+const TARGET_STORAGE_KEY = "omega-target";
+const DEFAULT_TARGET = "pc";
 const EMPTY_TEXT = "—";
 
 const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
-
-metricEngine.textContent = SpeechRecognitionCtor ? "navigateur (en ligne)" : "Whisper local (secours)";
 
 // Token anti-CSRF injecte par le backend dans index.html ; sans lui, /chat /stt /tts repondent 403.
 const OMEGA_TOKEN = (document.querySelector('meta[name="omega-token"]') || {}).content || "";
@@ -53,35 +46,71 @@ async function readJson(res) {
   return data;
 }
 
+// --- Cible Claude (PC / VPS), memorisee dans le navigateur --------------------------------
+
+let target = localStorage.getItem(TARGET_STORAGE_KEY) === "vps" ? "vps" : DEFAULT_TARGET;
+let targetsInfo = {}; // dernier /status : { pc: {label, configured, connected, plan}, vps: {...} }
+
+function targetLabel() {
+  return target === "vps" ? "VPS" : "PC";
+}
+
+function renderTargets() {
+  targetBtns.forEach((btn) => {
+    const name = btn.dataset.target;
+    const info = targetsInfo[name];
+    btn.setAttribute("aria-checked", String(name === target));
+    btn.disabled = !!info && !info.configured;
+    document.querySelector(`[data-dot="${name}"]`).classList.toggle("on", !!(info && info.connected));
+  });
+  const plan = (targetsInfo[target] || {}).plan;
+  planEl.textContent = plan ? (plan.status === "ok" ? plan.plan : plan.detail || "?") : EMPTY_TEXT;
+  if (currentState === "idle") setState("idle");
+}
+
+function selectTarget(name) {
+  target = name;
+  localStorage.setItem(TARGET_STORAGE_KEY, name);
+  renderTargets();
+}
+
+targetBtns.forEach((btn) => btn.addEventListener("click", () => selectTarget(btn.dataset.target)));
+
+// --- Etats ---------------------------------------------------------------------------------
+
 const STATES = {
-  idle: { label: "pret", btn: "Cliquer pour parler", dot: "" },
-  listening: { label: "j'ecoute", btn: "J'écoute…", dot: "listening" },
-  transcribing: { label: "je transcris", btn: "Je transcris…", dot: "busy" },
-  thinking: { label: "en reflexion (Claude VPS)", btn: "Claude réfléchit…", dot: "busy" },
-  speaking: { label: "je reponds", btn: "Je réponds…", dot: "speaking" },
-  error: { label: "erreur", btn: "Cliquer pour parler", dot: "error" },
+  idle: { label: () => `prêt — clique ou Espace pour parler à Claude ${targetLabel()}`, cls: "" },
+  listening: { label: () => "j'écoute…", cls: "listening" },
+  transcribing: { label: () => "je transcris…", cls: "busy" },
+  thinking: { label: () => `Claude ${targetLabel()} réfléchit…`, cls: "busy" },
+  speaking: { label: () => "je réponds…", cls: "speaking" },
+  error: { label: () => "erreur", cls: "error" },
 };
 
 let currentState = "idle";
 
 function setState(name) {
-  const s = STATES[name] || STATES.idle;
   currentState = STATES[name] ? name : "idle";
-  statusText.textContent = s.label;
-  statusDot.className = "dot" + (s.dot ? ` ${s.dot}` : "");
-  talkBtnLabel.textContent = s.btn;
-  talkBtn.classList.toggle("listening", currentState === "listening");
+  const s = STATES[currentState];
+  statusText.textContent = s.label();
+  statusText.className = "state" + (s.cls ? ` ${s.cls}` : "");
 }
 
-// Etape 7 : efface transcription et reponse de l'ecran et libere l'audio ; aucun historique.
+function showExchange() {
+  exchangeEl.hidden = !(lastUserEl.textContent || lastReplyEl.textContent);
+}
+
+// Efface transcription et reponse de l'ecran et libere l'audio ; aucun historique.
 function clearExchange() {
-  lastUserEl.textContent = EMPTY_TEXT;
-  lastReplyEl.textContent = EMPTY_TEXT;
+  lastUserEl.textContent = "";
+  lastReplyEl.textContent = "";
+  showExchange();
   releaseAudio();
 }
 
 function showError(message) {
   lastReplyEl.textContent = message;
+  showExchange();
   setState("error");
 }
 
@@ -206,6 +235,7 @@ function pump(ex) {
 function enqueueSentence(ex, rawText) {
   ex.reply = ex.reply ? `${ex.reply} ${rawText}` : rawText;
   lastReplyEl.textContent = ex.reply;
+  showExchange();
   const spoken = cleanForSpeech(rawText);
   if (spoken) ex.items.push({ text: spoken, blob: null });
   if (currentState === "thinking") setState("speaking");
@@ -250,8 +280,6 @@ function handleChatEvent(ex, line) {
   }
   if (evt.type === "sentence" && typeof evt.text === "string" && evt.text.trim()) {
     enqueueSentence(ex, evt.text.trim());
-  } else if (evt.type === "done") {
-    if (typeof evt.cost_usd === "number") metricCost.textContent = `$${evt.cost_usd.toFixed(2)}`;
   } else if (evt.type === "error") {
     throw new Error(evt.error || "erreur Claude");
   }
@@ -281,14 +309,15 @@ async function runChat(text) {
   const ex = createExchange();
   exchange = ex;
   lastUserEl.textContent = text;
-  lastReplyEl.textContent = EMPTY_TEXT;
+  lastReplyEl.textContent = "";
+  showExchange();
   setState("thinking");
   const player = playLoop(ex);
   try {
     const res = await apiFetch("/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, target }),
       signal: ex.controller.signal,
     });
     const type = res.headers.get("Content-Type") || "";
@@ -353,7 +382,8 @@ function startSpeechListening(session) {
     let text = "";
     for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
     heard = text;
-    lastUserEl.textContent = text || EMPTY_TEXT;
+    lastUserEl.textContent = text;
+    showExchange();
     if (e.results[e.results.length - 1].isFinal) send(text);
   };
   rec.onerror = (e) => {
@@ -650,65 +680,57 @@ document.addEventListener("keyup", (e) => {
   if (e.code === "Space" && !isTypingTarget(e.target)) e.preventDefault();
 });
 
-// --- Cockpit -------------------------------------------------------------------------------
+// --- Etat des cibles et abonnement ------------------------------------------------------------
 
 async function refreshStatus() {
   try {
     const res = await apiFetch("/status");
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-
-    const vps = data.vps || {};
-    if (!data.vps_configured) metricVps.textContent = "non configuré";
-    else metricVps.textContent = vps.host ? `configuré (${vps.host})` : "configuré";
-    metricSession.textContent = vps.session_id ? String(vps.session_id).slice(0, SESSION_ID_SHORT) : "nouvelle";
-    metricCost.textContent = typeof vps.last_cost_usd === "number" ? `$${vps.last_cost_usd.toFixed(2)}` : "—";
-
-    const pending = data.queue.pending_chat_requests;
-    metricQueue.textContent = pending > 0 ? `${pending} en cours` : "inactif";
-
-    const sttMetric = data.metrics.stt || {};
-    metricStt.textContent = sttMetric.detail || "—";
-
-    const claude = data.metrics.claude_code;
-    metricClaude.textContent = claude.status === "ok" ? claude.detail : (claude.detail || "à configurer");
-
-    const or = data.metrics.openrouter;
-    metricOpenrouter.textContent =
-      or.status === "ok" ? JSON.stringify(or.detail) : (or.detail || "à configurer");
+    targetsInfo = (await res.json()).targets || {};
+    const current = targetsInfo[target];
+    if (current && !current.configured) {
+      const other = Object.keys(targetsInfo).find((n) => targetsInfo[n].configured);
+      if (other) target = other; // pas memorise : la cible preferee revient si elle est reconfiguree
+    }
   } catch (err) {
-    metricVps.textContent = "indisponible";
+    targetsInfo = {};
   }
+  renderTargets();
 }
 
 setState("idle");
+renderTargets();
 refreshStatus();
 setInterval(refreshStatus, STATUS_POLL_MS);
 
-// Orbe violette animee (canvas), purement decorative.
+// Orbe violette animee (canvas) : elle sert de bouton et pulse selon l'etat.
 const canvas = document.getElementById("orb");
 const ctx = canvas.getContext("2d");
+const ORB_BASE_R = 58;
+const ORB_RING_GAP = 10;
+const ORB_PULSE = { idle: 5, listening: 12, speaking: 9 };
+const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 let t = 0;
 function drawOrb() {
-  t += 0.02;
+  t += reduceMotion ? 0 : currentState === "listening" ? 0.06 : 0.02;
   const { width, height } = canvas;
   ctx.clearRect(0, 0, width, height);
   const cx = width / 2;
   const cy = height / 2;
-  const baseR = 90;
+  const pulse = ORB_PULSE[currentState] || ORB_PULSE.idle;
   for (let i = 0; i < 3; i++) {
-    const r = baseR + Math.sin(t + i) * 10 + i * 14;
+    const r = ORB_BASE_R + Math.sin(t + i) * pulse + i * ORB_RING_GAP;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(124, 58, 237, ${0.35 - i * 0.1})`;
+    ctx.strokeStyle = `rgba(124, 58, 237, ${0.4 - i * 0.12})`;
     ctx.lineWidth = 2;
     ctx.stroke();
   }
-  const gradient = ctx.createRadialGradient(cx, cy, 10, cx, cy, baseR);
-  gradient.addColorStop(0, "rgba(167, 139, 250, 0.9)");
+  const gradient = ctx.createRadialGradient(cx, cy, 6, cx, cy, ORB_BASE_R);
+  gradient.addColorStop(0, currentState === "listening" ? "rgba(196, 181, 253, 1)" : "rgba(167, 139, 250, 0.9)");
   gradient.addColorStop(1, "rgba(124, 58, 237, 0.05)");
   ctx.beginPath();
-  ctx.arc(cx, cy, baseR - 20, 0, Math.PI * 2);
+  ctx.arc(cx, cy, ORB_BASE_R - 12, 0, Math.PI * 2);
   ctx.fillStyle = gradient;
   ctx.fill();
   requestAnimationFrame(drawOrb);

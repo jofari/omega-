@@ -11,5 +11,6 @@ __pycache__/
 *.py[cod]
 .venv/
 
-# Session Claude VPS (id de conversation)
+# Sessions Claude PC / VPS (id de conversation)
+pc_session.json
 vps_session.json

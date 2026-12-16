@@ -46,12 +46,11 @@ _INT16_FULL_SCALE = 32768.0
 
 _model: "WhisperModel | None" = None
 _model_lock = threading.Lock()  # un seul chargement, meme si warm-up et 1re requete se croisent
-_load_error: str | None = _IMPORT_ERROR
 
 
 def _get_model() -> "WhisperModel":
     """Charge le modele une seule fois (thread-safe). A appeler hors de l'event loop."""
-    global _model, _load_error
+    global _model
     if WhisperModel is None:
         raise RuntimeError(f"faster-whisper indisponible ({_IMPORT_ERROR})")
     with _model_lock:
@@ -60,16 +59,11 @@ def _get_model() -> "WhisperModel":
                 "Chargement du modele Whisper '%s' (%s / %s)...",
                 WHISPER_MODEL_SIZE, WHISPER_DEVICE, WHISPER_COMPUTE_TYPE,
             )
-            try:
-                _model = WhisperModel(
-                    WHISPER_MODEL_SIZE,
-                    device=WHISPER_DEVICE,
-                    compute_type=WHISPER_COMPUTE_TYPE,
-                )
-            except Exception as exc:
-                _load_error = f"{type(exc).__name__}: {exc}"
-                raise
-            _load_error = None
+            _model = WhisperModel(
+                WHISPER_MODEL_SIZE,
+                device=WHISPER_DEVICE,
+                compute_type=WHISPER_COMPUTE_TYPE,
+            )
             logger.info("Modele Whisper '%s' pret.", WHISPER_MODEL_SIZE)
         return _model
 
@@ -80,18 +74,6 @@ def warm_up() -> None:
         _get_model()
     except Exception:
         logger.exception("Pre-chargement Whisper impossible (la 1re requete /stt reessaiera)")
-
-
-def status() -> dict:
-    """Etat du modele pour le cockpit (lecture memoire, instantane)."""
-    label = f"whisper {WHISPER_MODEL_SIZE} ({WHISPER_DEVICE}/{WHISPER_COMPUTE_TYPE})"
-    if _IMPORT_ERROR:
-        return {"status": "error", "detail": f"faster-whisper indisponible — {_IMPORT_ERROR}"}
-    if _model is not None:
-        return {"status": "ready", "detail": f"pret — {label}"}
-    if _load_error:
-        return {"status": "error", "detail": _load_error}
-    return {"status": "loading", "detail": f"chargement — {label}"}
 
 
 def _resample(samples: np.ndarray, src_rate: int) -> np.ndarray:

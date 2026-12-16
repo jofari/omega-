@@ -1,4 +1,4 @@
-"""Omega — backend FastAPI local : STT, TTS, pont SSH vers Claude Code (VPS), cockpit.
+"""Omega — backend FastAPI local : STT, TTS, pont vers Claude Code (PC local ou VPS en SSH).
 
 Regle n°1 (fluidite) : rien de bloquant dans l'event loop. Le CPU (Whisper), les
 subprocess et les appels HTTP synchrones tournent dans des threads ; le TTS est streame.
@@ -8,12 +8,10 @@ import asyncio
 import json
 import logging
 import secrets
-import shutil
+import shlex
 import subprocess
 import threading
 import time
-import urllib.error
-import urllib.request
 from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 from html import escape
@@ -24,21 +22,23 @@ from uuid import uuid4
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from bridge import BRIDGES, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
 from config import (
     OMEGA_TOKEN,
-    OPENROUTER_API_KEY,
+    PC_CLAUDE_BIN,
+    PLAN_CACHE_TTL,
     STATIC_DIR,
-    STATUS_CACHE_TTL,
     TMP_DIR,
     TRUSTED_HOSTS,
+    VPS_CLAUDE_BIN,
+    VPS_HOST,
     force_utf8_console,
 )
 import stt
 import tts
-import vps_bridge
 
 force_utf8_console()  # console Windows cp1252 : accents dans les logs/exceptions sans crash
 
@@ -50,17 +50,11 @@ logger.setLevel(logging.INFO)  # nos logs (warm-up Whisper, echecs) en INFO, san
 
 class ChatRequest(BaseModel):
     text: str
+    target: str = Field(default="pc", pattern="^(pc|vps)$")
 
 
 class TTSRequest(BaseModel):
     text: str
-
-
-# --- Etat cockpit (en memoire, best-effort) ---
-_state = {
-    "pending_chat_requests": 0,
-    "last_exchange": None,  # {"at": float} : horodatage seul, jamais le texte des echanges
-}
 
 
 def _clean_tmp_dir() -> None:
@@ -79,11 +73,12 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Warm-up Whisper dans un thread daemon : le serveur repond tout de suite, la 1re requete
     # /stt ne paie pas le chargement du modele, et un arret n'attend pas la fin du chargement.
     threading.Thread(target=stt.warm_up, name="whisper-warmup", daemon=True).start()
-    await vps_bridge.start()  # pre-lance la session Claude VPS (ne leve jamais)
+    # Pre-lance les sessions Claude (ne levent jamais) : le 1er message ne paie pas le demarrage.
+    await asyncio.gather(*(b.start() for b in BRIDGES.values()))
     try:
         yield
     finally:
-        await vps_bridge.close()
+        await asyncio.gather(*(b.close() for b in BRIDGES.values()))
 
 
 app = FastAPI(title="Omega", lifespan=lifespan)
@@ -207,98 +202,100 @@ async def tts_endpoint(payload: TTSRequest) -> StreamingResponse:
     )
 
 
-# --- Chat (pont SSH -> Claude Code sur le VPS) ---------------------------------------------
+# --- Chat (pont vers Claude Code : PC ou VPS) ----------------------------------------------
 
 
 def _ndjson(event: dict) -> bytes:
     return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-async def _chat_events(text: str) -> AsyncIterator[bytes]:
+async def _chat_events(bridge: ClaudeBridge, text: str) -> AsyncIterator[bytes]:
     """Flux NDJSON : `sentence`* puis `done`, ou `error` (fin du flux) si echec en cours de route."""
-    _state["pending_chat_requests"] += 1
     try:
-        async with aclosing(vps_bridge.ask_stream(text)) as sentences:
+        async with aclosing(bridge.ask_stream(text)) as sentences:
             async for sentence in sentences:
                 yield _ndjson({"type": "sentence", "text": sentence})
-        _state["last_exchange"] = {"at": time.time()}
-        yield _ndjson({"type": "done", "cost_usd": vps_bridge.status()["last_cost_usd"]})
-    except (TimeoutError, vps_bridge.BridgeError) as exc:
+        yield _ndjson({"type": "done"})
+    except (TimeoutError, BridgeError) as exc:
         yield _ndjson({"type": "error", "error": str(exc)})
     except Exception as exc:  # erreurs OS/reseau : toujours un evenement propre pour le front
-        logger.exception("Échange avec Claude VPS en échec")
+        logger.exception("Échange avec Claude %s en échec", bridge.label)
         yield _ndjson({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
-    finally:
-        _state["pending_chat_requests"] -= 1
 
 
 @app.post("/chat", dependencies=[Depends(require_local_client)])
 async def chat_endpoint(payload: ChatRequest) -> Response:
-    if not vps_bridge.is_configured():
-        return JSONResponse({"error": "VPS non configuré — renseigne VPS_HOST dans .env"})
+    bridge = BRIDGES[payload.target]
+    if not bridge.configured:
+        return JSONResponse({"error": bridge.not_configured_msg})
     text = payload.text.strip()
     if not text:
         return JSONResponse({"error": "Texte vide"})
     return StreamingResponse(
-        _chat_events(text),
+        _chat_events(bridge, text),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 
-# --- Metriques cockpit --------------------------------------------------------------------
+# --- Abonnement Claude (`claude auth status`) ----------------------------------------------
+
+PLAN_LABELS = {"free": "Free", "pro": "Pro", "max": "Max", "team": "Team", "enterprise": "Enterprise"}
+PC_AUTH_TIMEOUT = 10
+VPS_AUTH_TIMEOUT = 20
 
 
-def _claude_code_usage() -> dict:
-    # shutil.which renvoie le chemin complet (claude.cmd sur Windows, que ["claude", ...]
-    # ne trouverait pas).
-    claude_path = shutil.which("claude")
-    if claude_path is None:
-        return {"status": "unavailable", "detail": "CLI `claude` introuvable localement"}
+def _parse_plan(output: str) -> dict:
+    """Abonnement lisible depuis la sortie JSON de `claude auth status` ; jamais l'email."""
+    try:
+        data = json.loads(output)
+    except ValueError:
+        return {"status": "error", "detail": "réponse illisible"}
+    if not isinstance(data, dict) or not data.get("loggedIn"):
+        return {"status": "error", "detail": "non connecté"}
+    plan = str(data.get("subscriptionType") or data.get("planTier") or "").lower()
+    if plan:
+        return {"status": "ok", "plan": PLAN_LABELS.get(plan, plan.capitalize())}
+    return {"status": "ok", "plan": "API" if data.get("authMethod") != "claude.ai" else "?"}
+
+
+def _run_auth_status(argv: list[str], timeout: float) -> dict:
     try:
         result = subprocess.run(
-            [claude_path, "auth", "status"],
+            argv,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             stdin=subprocess.DEVNULL,
-            timeout=5,
+            timeout=timeout,
         )
-        output = (result.stdout or result.stderr).strip()
-        if result.returncode != 0:
-            return {"status": "error", "detail": output or f"claude auth status : code {result.returncode}"}
-        return {"status": "ok", "detail": output}
     except Exception as exc:  # subprocess.TimeoutExpired, OSError, etc.
-        return {"status": "unavailable", "detail": str(exc)}
+        return {"status": "error", "detail": type(exc).__name__}
+    if result.returncode != 0:
+        return {"status": "error", "detail": f"code {result.returncode}"}
+    return _parse_plan(result.stdout)
 
 
-def _openrouter_usage() -> dict:
-    if not OPENROUTER_API_KEY:
-        return {"status": "not_configured", "detail": "à configurer (OPENROUTER_API_KEY manquant)"}
-    req = urllib.request.Request(
-        "https://openrouter.ai/api/v1/auth/key",
-        headers={"Authorization": f"Bearer {OPENROUTER_API_KEY}"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            raw = resp.read().decode("utf-8", "replace")
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return {"status": "error", "detail": "réponse OpenRouter non-JSON"}
-    except Exception as exc:  # URLError, HTTPError, TimeoutError, erreurs socket...
-        return {"status": "error", "detail": str(exc)}
-    if isinstance(data, dict):
-        return {"status": "ok", "detail": data.get("data", data)}
-    return {"status": "ok", "detail": data}
+def _pc_plan() -> dict:
+    if not PC_CLAUDE_BIN:
+        return {"status": "error", "detail": "Claude Code introuvable"}
+    return _run_auth_status([PC_CLAUDE_BIN, "auth", "status"], PC_AUTH_TIMEOUT)
+
+
+def _vps_plan() -> dict:
+    if not VPS_HOST:
+        return {"status": "error", "detail": "non configuré"}
+    remote = f"{shlex.quote(VPS_CLAUDE_BIN)} auth status"
+    return _run_auth_status([SSH_BIN, *SSH_OPTIONS, VPS_HOST, remote], VPS_AUTH_TIMEOUT)
 
 
 class _CachedMetric:
     """Metrique calculee dans un thread, en cache `ttl` s, servie perimee pendant un rafraichissement.
 
-    /status est polle toutes les 5 s : sans cache, `claude auth status` (subprocess) et l'appel
-    OpenRouter etaient relances a chaque poll ; sans thread, ils gelaient l'event loop.
-    Une metrique qui echoue renvoie {"status": "error"} et ne fait jamais tomber /status.
+    Sans cache, chaque poll de /status relancerait un subprocess (voire un SSH) ; sans thread,
+    l'event loop gelerait. Une metrique qui echoue renvoie {"status": "error"} sans faire tomber
+    /status.
     """
 
     def __init__(self, name: str, compute: Callable[[], dict], ttl: float) -> None:
@@ -323,32 +320,23 @@ class _CachedMetric:
             value = await asyncio.to_thread(self._compute)
         except Exception as exc:
             logger.warning("Métrique %s en échec : %s", self.name, exc)
-            value = {"status": "error", "detail": f"{type(exc).__name__}: {exc}"}
+            value = {"status": "error", "detail": type(exc).__name__}
         self._value = value
         self._at = time.monotonic()
 
 
-_claude_metric = _CachedMetric("claude_code", _claude_code_usage, STATUS_CACHE_TTL)
-_openrouter_metric = _CachedMetric("openrouter", _openrouter_usage, STATUS_CACHE_TTL)
+_plans = {
+    "pc": _CachedMetric("plan_pc", _pc_plan, PLAN_CACHE_TTL),
+    "vps": _CachedMetric("plan_vps", _vps_plan, PLAN_CACHE_TTL),
+}
 
 
 @app.get("/status", dependencies=[Depends(require_local_host)])
 async def status_endpoint() -> JSONResponse:
-    claude, openrouter = await asyncio.gather(_claude_metric.get(), _openrouter_metric.get())
+    names = list(BRIDGES)
+    plans = await asyncio.gather(*(_plans[n].get() for n in names))
     return JSONResponse(
-        {
-            "queue": {
-                "pending_chat_requests": _state["pending_chat_requests"],
-                "last_exchange_at": (_state["last_exchange"] or {}).get("at"),
-            },
-            "vps_configured": vps_bridge.is_configured(),
-            "vps": vps_bridge.status(),
-            "metrics": {
-                "claude_code": claude,
-                "openrouter": openrouter,
-                "stt": stt.status(),
-            },
-        }
+        {"targets": {n: {**BRIDGES[n].status(), "plan": plan} for n, plan in zip(names, plans)}}
     )
 
 

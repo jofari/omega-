@@ -9,82 +9,31 @@
 <link rel="stylesheet" href="/static/style.css" />
 </head>
 <body>
-  <div class="omega-shell">
-    <header class="omega-header">
-      <div class="omega-logo">
-        <span class="omega-glyph">&#937;</span>
-        <span class="omega-title">OMEGA</span>
-      </div>
-      <div class="omega-status" id="status-pill">
-        <span class="dot" id="status-dot"></span>
-        <span id="status-text">pret</span>
-      </div>
+  <main class="card">
+    <header class="top">
+      <span class="logo"><span class="glyph">&#937;</span>OMEGA</span>
+      <span class="plan" id="plan" title="Abonnement Claude de la cible choisie">—</span>
     </header>
 
-    <main class="omega-main">
-      <section class="omega-core">
-        <canvas id="orb" width="320" height="320"></canvas>
-        <button id="talk-btn" class="talk-btn">
-          <span id="talk-btn-label">Cliquer pour parler</span>
-        </button>
-        <p class="hint">Clique (ou Espace) pour parler ; l'envoi part tout seul quand tu t'arretes. Re-clique pour arreter.</p>
-      </section>
+    <div class="targets" role="radiogroup" aria-label="Claude à qui parler">
+      <button class="target" data-target="pc" role="radio" aria-checked="false">
+        <span class="dot" data-dot="pc"></span>PC
+      </button>
+      <button class="target" data-target="vps" role="radio" aria-checked="false">
+        <span class="dot" data-dot="vps"></span>VPS
+      </button>
+    </div>
 
-      <section class="omega-panel">
-        <div class="panel-block">
-          <h2>Echange en cours</h2>
-          <div class="exchange">
-            <div class="exchange-row">
-              <span class="exchange-label">Toi</span>
-              <p id="last-user">—</p>
-            </div>
-            <div class="exchange-row">
-              <span class="exchange-label">Claude</span>
-              <p id="last-reply">—</p>
-            </div>
-          </div>
-        </div>
+    <button id="talk-btn" class="orb" aria-label="Parler">
+      <canvas id="orb" width="200" height="200"></canvas>
+    </button>
+    <p class="state" id="status-text">prêt</p>
 
-        <div class="panel-block">
-          <h2>Cockpit</h2>
-          <ul class="metrics">
-            <li>
-              <span class="metric-label">VPS (Claude)</span>
-              <span class="metric-value" id="metric-vps">—</span>
-            </li>
-            <li>
-              <span class="metric-label">Session</span>
-              <span class="metric-value" id="metric-session">—</span>
-            </li>
-            <li>
-              <span class="metric-label">Dernier coût</span>
-              <span class="metric-value" id="metric-cost">—</span>
-            </li>
-            <li>
-              <span class="metric-label">File d'attente</span>
-              <span class="metric-value" id="metric-queue">—</span>
-            </li>
-            <li>
-              <span class="metric-label">Reconnaissance</span>
-              <span class="metric-value" id="metric-engine">—</span>
-            </li>
-            <li>
-              <span class="metric-label">Whisper (secours)</span>
-              <span class="metric-value" id="metric-stt">—</span>
-            </li>
-            <li>
-              <span class="metric-label">Claude Code</span>
-              <span class="metric-value" id="metric-claude">—</span>
-            </li>
-            <li>
-              <span class="metric-label">OpenRouter</span>
-              <span class="metric-value" id="metric-openrouter">—</span>
-            </li>
-          </ul>
-        </div>
-      </section>
-    </main>
-  </div>
+    <section class="exchange" id="exchange" hidden>
+      <p class="you" id="last-user"></p>
+      <p class="reply" id="last-reply"></p>
+    </section>
+  </main>
 
   <audio id="tts-audio" hidden></audio>
   <script src="/static/app.js"></script>

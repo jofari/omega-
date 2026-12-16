@@ -6,6 +6,7 @@ ou vaut None, et c'est le code appelant qui degrade proprement (ex. /chat -> {"e
 
 import os
 import secrets
+import shutil
 import sys
 from pathlib import Path
 
@@ -49,27 +50,32 @@ def _float_or_default(raw: str, default: float) -> float:
     return value if value > 0 else default
 
 
-# --- Pont Claude Code sur le VPS (SSH, session headless) ---
-VPS_HOST = _env("VPS_HOST")  # alias ~/.ssh/config ou IP ; vide = pont desactive
+# --- Pont Claude Code : deux cibles, le PC local et le VPS (SSH) ---
+# PC : vide = `claude` trouve dans le PATH ; None = Claude Code absent, cible desactivee.
+PC_CLAUDE_BIN = _env("PC_CLAUDE_BIN") or shutil.which("claude")
+PC_WORKDIR = _env("PC_WORKDIR", str(Path.home()))
+# Vide = on ne passe pas --permission-mode : les reglages ~/.claude du PC s'appliquent.
+PC_PERMISSION_MODE = _env("PC_PERMISSION_MODE")
+
+VPS_HOST = _env("VPS_HOST")  # alias ~/.ssh/config ou IP ; vide = cible VPS desactivee
 # Chemin absolu obligatoire : ~/.local/bin n'est pas dans le PATH d'un SSH non interactif.
 VPS_CLAUDE_BIN = _env("VPS_CLAUDE_BIN", "/root/.local/bin/claude")
 VPS_WORKDIR = _env("VPS_WORKDIR", "/root")
-# Vide = on ne passe pas --permission-mode : les reglages ~/.claude du VPS s'appliquent.
 VPS_PERMISSION_MODE = _env("VPS_PERMISSION_MODE")
+
 # Delai d'INACTIVITE max (aucune ligne recue du flux) par tour. Les vraies taches de Claude Code
 # prennent de 30 s a plusieurs minutes.
 CLAUDE_REPLY_TIMEOUT = _float_or_default(os.getenv("CLAUDE_REPLY_TIMEOUT", ""), 300.0)
 # Consigne ajoutee au prompt systeme de Claude Code (reponses courtes, sans markdown : c'est lu
 # a voix haute). `none` dans .env = desactive (une valeur vide vaut le defaut, cf. _env).
+# VPS_VOICE_PROMPT reste accepte (ancien nom).
 _DEFAULT_VOICE_PROMPT = (
     "Tu réponds à l'oral via un assistant vocal : phrases courtes et naturelles, pas de markdown, "
     "pas de listes à puces, pas de blocs de code sauf demande explicite. "
     "Si tu fais une tâche, annonce brièvement le résultat."
 )
-_voice_prompt = _env("VPS_VOICE_PROMPT", _DEFAULT_VOICE_PROMPT)
-VPS_VOICE_PROMPT = "" if _voice_prompt.lower() == "none" else _voice_prompt
-# Persistance du session_id : la conversation survit a un redemarrage d'Omega.
-VPS_SESSION_FILE = BASE_DIR / "vps_session.json"
+_voice_prompt = _env("VOICE_PROMPT") or _env("VPS_VOICE_PROMPT", _DEFAULT_VOICE_PROMPT)
+VOICE_PROMPT = "" if _voice_prompt.lower() == "none" else _voice_prompt
 
 # --- STT (faster-whisper) ---
 WHISPER_MODEL_SIZE = _env("WHISPER_MODEL_SIZE", "small")
@@ -79,11 +85,8 @@ WHISPER_COMPUTE_TYPE = _env("WHISPER_COMPUTE_TYPE", "int8")
 # --- TTS (edge-tts) ---
 TTS_VOICE = _env("TTS_VOICE", "fr-FR-DeniseNeural")
 
-# --- Metriques (cockpit) ---
-OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY") or None
-# /status est polle toutes les 5 s par le front : les metriques lentes (subprocess, HTTP)
-# sont recalculees au plus une fois par STATUS_CACHE_TTL secondes.
-STATUS_CACHE_TTL = _float_or_default(os.getenv("STATUS_CACHE_TTL", ""), 30.0)
+# --- Abonnement (`claude auth status`, lent : subprocess / SSH) ---
+PLAN_CACHE_TTL = _float_or_default(os.getenv("PLAN_CACHE_TTL", ""), 600.0)
 
 # --- Securite locale (anti-CSRF sur /chat /stt /tts : Claude Code execute de VRAIES actions sur le VPS) ---
 # Secret partage backend <-> page : injecte dans index.html par GET /, renvoye par app.js dans
