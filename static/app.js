@@ -725,7 +725,7 @@ setInterval(tickClock, CLOCK_TICK_MS);
 const canvas = document.getElementById("orb");
 const ctx = canvas.getContext("2d");
 const PARTICLES = 6000;
-const SPHERE_RATIO = 0.29; // rayon / plus petit cote de l'ecran
+const SPHERE_RATIO = 0.22; // rayon / plus petit cote de l'ecran
 const TILT = 0.35; // inclinaison de l'axe de rotation (rad)
 const DOT_SIZE = 1.6;
 // vitesse de rotation (rad/frame), amplitude de respiration, couleur des particules

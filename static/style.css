@@ -15,6 +15,9 @@
 
 * { box-sizing: border-box; }
 
+/* Toute l'interface autour de la sphere reduite d'un quart. */
+.toolbar, .clock, .panel, .exchange { zoom: 0.75; }
+
 html, body { height: 100%; }
 
 body {
@@ -37,7 +40,7 @@ body {
   position: fixed;
   left: 50%;
   top: 50%;
-  width: min(62vmin, 640px);
+  width: min(46vmin, 480px);
   aspect-ratio: 1;
   transform: translate(-50%, -50%);
   border: 0;
