@@ -87,7 +87,7 @@ projet. Le script :
 2. force `PYTHONUTF8=1` pour éviter les problèmes d'accents dans la console ;
 3. vérifie que `.env` existe, sinon affiche un avertissement et s'arrête ;
 4. active `.venv\Scripts\activate.bat` s'il existe (sinon utilise le Python du PATH) ;
-5. ouvre le navigateur par défaut sur `http://127.0.0.1:8000` (après 3 s) ;
+5. ouvre Omega dans une fenêtre Edge sans onglets de 1280×720 (après 3 s ; taille réglable en haut du script avec `OMEGA_WIDTH` et `OMEGA_HEIGHT`) ;
 6. lance `python -m uvicorn app:app --host 127.0.0.1 --port 8000`.
 
 `Ctrl+C` dans la fenêtre arrête le serveur. Le script ne crée ni ne modifie aucun

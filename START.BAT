@@ -47,8 +47,12 @@ if errorlevel 1 (
 
 rem Ouvrir le navigateur par defaut (apres un court delai, le temps que le
 rem serveur demarre). Lance en arriere-plan pour ne pas bloquer le script.
-echo [INFO] Ouverture du navigateur sur http://127.0.0.1:8000 ...
-start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process 'http://127.0.0.1:8000'"
+rem Taille de la fenetre Omega (fenetre d'application Edge, sans onglets ni barre d'adresse).
+set OMEGA_WIDTH=1280
+set OMEGA_HEIGHT=720
+
+echo [INFO] Ouverture d'Omega dans une fenetre %OMEGA_WIDTH%x%OMEGA_HEIGHT% ...
+start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Seconds 3; Start-Process msedge -ArgumentList '--app=http://127.0.0.1:8000','--window-size=%OMEGA_WIDTH%,%OMEGA_HEIGHT%'"
 
 rem Lancer le serveur (Ctrl+C pour l'arreter).
 echo [INFO] Demarrage d'Omega sur http://127.0.0.1:8000 ^(Ctrl+C pour arreter^)...
