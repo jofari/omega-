@@ -163,7 +163,7 @@ omega/
   app.py              FastAPI : routes /stt /tts /chat /status + fichiers statiques,
                       garde anti-CSRF, warm-up Whisper, abonnement en cache
   bridge.py           sessions Claude Code persistantes : cible PC (local) et VPS (SSH)
-  static/index.html   UI violette Omega
+  static/index.html   UI plein écran : sphère de particules, cibles PC/VPS, horloge, état
   static/style.css
   static/app.js       clic unique, Web Speech API (+ secours WAV/silence), /chat en
                       streaming NDJSON, file de lecture TTS, états, effacement

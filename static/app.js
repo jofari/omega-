@@ -79,7 +79,7 @@ targetBtns.forEach((btn) => btn.addEventListener("click", () => selectTarget(btn
 // --- Etats ---------------------------------------------------------------------------------
 
 const STATES = {
-  idle: { label: () => `prêt — clique ou Espace pour parler à Claude ${targetLabel()}`, cls: "" },
+  idle: { label: () => `prêt — Claude ${targetLabel()}`, cls: "" },
   listening: { label: () => "j'écoute…", cls: "listening" },
   transcribing: { label: () => "je transcris…", cls: "busy" },
   thinking: { label: () => `Claude ${targetLabel()} réfléchit…`, cls: "busy" },
@@ -94,6 +94,7 @@ function setState(name) {
   const s = STATES[currentState];
   statusText.textContent = s.label();
   statusText.className = "state" + (s.cls ? ` ${s.cls}` : "");
+  document.body.dataset.state = currentState;
 }
 
 function showExchange() {
@@ -703,36 +704,98 @@ renderTargets();
 refreshStatus();
 setInterval(refreshStatus, STATUS_POLL_MS);
 
-// Orbe violette animee (canvas) : elle sert de bouton et pulse selon l'etat.
+// --- Horloge ---------------------------------------------------------------------------------
+
+const CLOCK_TICK_MS = 1000;
+const clockTime = document.getElementById("clock-time");
+const clockDate = document.getElementById("clock-date");
+const timeFmt = new Intl.DateTimeFormat("fr-FR", { hour: "2-digit", minute: "2-digit" });
+const dateFmt = new Intl.DateTimeFormat("fr-FR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+function tickClock() {
+  const now = new Date();
+  clockTime.textContent = timeFmt.format(now);
+  clockDate.textContent = dateFmt.format(now);
+}
+tickClock();
+setInterval(tickClock, CLOCK_TICK_MS);
+
+// --- Sphere de particules (canvas plein ecran), reagit a l'etat --------------------------------
+
 const canvas = document.getElementById("orb");
 const ctx = canvas.getContext("2d");
-const ORB_BASE_R = 58;
-const ORB_RING_GAP = 10;
-const ORB_PULSE = { idle: 5, listening: 12, speaking: 9 };
+const PARTICLES = 6000;
+const SPHERE_RATIO = 0.29; // rayon / plus petit cote de l'ecran
+const TILT = 0.35; // inclinaison de l'axe de rotation (rad)
+const DOT_SIZE = 1.6;
+// vitesse de rotation (rad/frame), amplitude de respiration, couleur des particules
+const ORB_STYLES = {
+  idle: { speed: 0.0015, breathe: 0.012, color: "180, 150, 255" },
+  listening: { speed: 0.004, breathe: 0.05, color: "196, 181, 253" },
+  transcribing: { speed: 0.008, breathe: 0.02, color: "167, 139, 250" },
+  thinking: { speed: 0.012, breathe: 0.02, color: "139, 92, 246" },
+  speaking: { speed: 0.004, breathe: 0.035, color: "192, 132, 252" },
+  error: { speed: 0.001, breathe: 0.01, color: "248, 113, 113" },
+};
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+// Repartition aleatoire uniforme sur la sphere (pas de motif en grille) + leger bruit radial.
+const points = Array.from({ length: PARTICLES }, () => {
+  const y = Math.random() * 2 - 1;
+  const r = Math.sqrt(1 - y * y);
+  const phi = Math.random() * Math.PI * 2;
+  const jitter = 1 + (Math.random() - 0.5) * 0.05;
+  return [Math.cos(phi) * r * jitter, y * jitter, Math.sin(phi) * r * jitter];
+});
+
+let viewW = 0;
+let viewH = 0;
+function resizeOrb() {
+  const dpr = window.devicePixelRatio || 1;
+  viewW = window.innerWidth;
+  viewH = window.innerHeight;
+  canvas.width = Math.round(viewW * dpr);
+  canvas.height = Math.round(viewH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener("resize", resizeOrb);
+resizeOrb();
+
+let angle = 0;
 let t = 0;
 function drawOrb() {
-  t += reduceMotion ? 0 : currentState === "listening" ? 0.06 : 0.02;
-  const { width, height } = canvas;
-  ctx.clearRect(0, 0, width, height);
-  const cx = width / 2;
-  const cy = height / 2;
-  const pulse = ORB_PULSE[currentState] || ORB_PULSE.idle;
-  for (let i = 0; i < 3; i++) {
-    const r = ORB_BASE_R + Math.sin(t + i) * pulse + i * ORB_RING_GAP;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(124, 58, 237, ${0.4 - i * 0.12})`;
-    ctx.lineWidth = 2;
-    ctx.stroke();
+  const style = ORB_STYLES[currentState] || ORB_STYLES.idle;
+  if (!reduceMotion) {
+    angle += style.speed;
+    t += 0.03;
   }
-  const gradient = ctx.createRadialGradient(cx, cy, 6, cx, cy, ORB_BASE_R);
-  gradient.addColorStop(0, currentState === "listening" ? "rgba(196, 181, 253, 1)" : "rgba(167, 139, 250, 0.9)");
-  gradient.addColorStop(1, "rgba(124, 58, 237, 0.05)");
-  ctx.beginPath();
-  ctx.arc(cx, cy, ORB_BASE_R - 12, 0, Math.PI * 2);
-  ctx.fillStyle = gradient;
-  ctx.fill();
+  ctx.clearRect(0, 0, viewW, viewH);
+  const cx = viewW / 2;
+  const cy = viewH / 2;
+  const radius = Math.min(viewW, viewH) * SPHERE_RATIO * (1 + Math.sin(t) * style.breathe);
+
+  const halo = ctx.createRadialGradient(cx, cy, radius * 0.2, cx, cy, radius * 1.5);
+  halo.addColorStop(0, `rgba(${style.color}, 0.16)`);
+  halo.addColorStop(1, "rgba(0, 0, 0, 0)");
+  ctx.fillStyle = halo;
+  ctx.fillRect(0, 0, viewW, viewH);
+
+  const cosA = Math.cos(angle);
+  const sinA = Math.sin(angle);
+  const cosT = Math.cos(TILT);
+  const sinT = Math.sin(TILT);
+  ctx.fillStyle = `rgb(${style.color})`;
+  for (const [x, y, z] of points) {
+    const x1 = x * cosA - z * sinA; // rotation autour de Y
+    const z1 = x * sinA + z * cosA;
+    const y2 = y * cosT - z1 * sinT; // inclinaison autour de X
+    const z2 = y * sinT + z1 * cosT;
+    const depth = (z2 + 1) / 2; // 0 = arriere, 1 = devant
+    ctx.globalAlpha = 0.2 + depth * 0.8;
+    const size = DOT_SIZE * (0.6 + depth * 0.6);
+    ctx.fillRect(cx + x1 * radius, cy + y2 * radius, size, size);
+  }
+  ctx.globalAlpha = 1;
   requestAnimationFrame(drawOrb);
 }
 drawOrb();

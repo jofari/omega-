@@ -8,32 +8,37 @@
 <title>Omega</title>
 <link rel="stylesheet" href="/static/style.css" />
 </head>
-<body>
-  <main class="card">
-    <header class="top">
-      <span class="logo"><span class="glyph">&#937;</span>OMEGA</span>
-      <span class="plan" id="plan" title="Abonnement Claude de la cible choisie">—</span>
-    </header>
+<body data-state="idle">
+  <canvas id="orb" aria-hidden="true"></canvas>
+  <button id="talk-btn" class="talk-zone" aria-label="Parler à Claude"></button>
 
-    <div class="targets" role="radiogroup" aria-label="Claude à qui parler">
-      <button class="target" data-target="pc" role="radio" aria-checked="false">
-        <span class="dot" data-dot="pc"></span>PC
-      </button>
-      <button class="target" data-target="vps" role="radio" aria-checked="false">
-        <span class="dot" data-dot="vps"></span>VPS
-      </button>
-    </div>
-
-    <button id="talk-btn" class="orb" aria-label="Parler">
-      <canvas id="orb" width="200" height="200"></canvas>
+  <nav class="toolbar" role="radiogroup" aria-label="Claude à qui parler">
+    <button class="target" data-target="pc" role="radio" aria-checked="false" title="Claude du PC">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>
+      <span>PC</span><span class="dot" data-dot="pc"></span>
     </button>
-    <p class="state" id="status-text">prêt</p>
+    <button class="target" data-target="vps" role="radio" aria-checked="false" title="Claude du VPS">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></svg>
+      <span>VPS</span><span class="dot" data-dot="vps"></span>
+    </button>
+  </nav>
 
-    <section class="exchange" id="exchange" hidden>
-      <p class="you" id="last-user"></p>
-      <p class="reply" id="last-reply"></p>
-    </section>
-  </main>
+  <header class="clock">
+    <span class="brand">OMEGA</span>
+    <time class="time" id="clock-time">--:--</time>
+    <span class="date" id="clock-date"></span>
+  </header>
+
+  <aside class="panel">
+    <div class="panel-head"><span>État</span><span id="plan" title="Abonnement Claude de la cible choisie">—</span></div>
+    <p class="state" id="status-text">prêt</p>
+    <p class="hint">Clic sur la sphère ou <kbd>Espace</kbd></p>
+  </aside>
+
+  <section class="exchange" id="exchange" hidden aria-live="polite">
+    <p class="you" id="last-user"></p>
+    <p class="reply" id="last-reply"></p>
+  </section>
 
   <audio id="tts-audio" hidden></audio>
   <script src="/static/app.js"></script>
