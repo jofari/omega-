@@ -1,4 +1,4 @@
-# Secrets et session Telegram (une session = acces total au compte) : ne jamais commiter
+# Secrets : ne jamais commiter
 .env
 *.session
 *.session-journal
@@ -10,3 +10,6 @@ tmp/
 __pycache__/
 *.py[cod]
 .venv/
+
+# Session Claude VPS (id de conversation)
+vps_session.json

@@ -12,7 +12,7 @@ av==18.1.0
 certifi==2026.7.22
 click==8.5.0
 ctranslate2==4.8.2
-edge-tts==7.2.8
+edge-tts==7.4.2
 fastapi==0.141.1
 faster-whisper==1.2.1
 filelock==3.32.6
@@ -32,17 +32,13 @@ onnxruntime==1.30.0
 packaging==26.3
 propcache==0.5.2
 protobuf==7.36.1
-pyaes==1.6.1
-pyasn1==0.6.4
 pydantic==2.13.5
 pydantic_core==2.46.5
 python-dotenv==1.2.3
 python-multipart==0.0.32
 PyYAML==6.0.3
-rsa==4.9.1
 starlette==1.6.0
 tabulate==0.10.0
-Telethon==1.45.0
 tokenizers==0.23.2
 tqdm==4.70.1
 typing-inspection==0.4.4

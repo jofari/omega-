@@ -4,7 +4,6 @@ Aucune valeur invalide ou absente ne doit faire planter l'import : tout a un def
 ou vaut None, et c'est le code appelant qui degrade proprement (ex. /chat -> {"error": ...}).
 """
 
-import logging
 import os
 import secrets
 import sys
@@ -18,8 +17,6 @@ TMP_DIR = BASE_DIR / "tmp"
 TMP_DIR.mkdir(exist_ok=True)
 
 load_dotenv(BASE_DIR / ".env")
-
-logger = logging.getLogger("omega.config")
 
 
 def force_utf8_console() -> None:
@@ -44,15 +41,6 @@ def _env(name: str, default: str = "") -> str:
     return os.getenv(name, "").strip() or default
 
 
-def _int_or_none(raw: str) -> int | None:
-    # try/except plutot qu'un test isdigit() : "²".isdigit() est vrai mais int("²") leve
-    # ValueError, et rien ne doit planter a l'import.
-    try:
-        return int(raw.strip())
-    except ValueError:
-        return None
-
-
 def _float_or_default(raw: str, default: float) -> float:
     try:
         value = float(raw.strip())
@@ -61,33 +49,27 @@ def _float_or_default(raw: str, default: float) -> float:
     return value if value > 0 else default
 
 
-def _parse_target(raw: str) -> int | str | None:
-    """Cible Telegram : '@username' du bot (str) ou ID numerique (int). None si vide."""
-    raw = raw.strip()
-    if not raw:
-        return None
-    # try/except plutot que lstrip("-").isdigit() : "--5" passait le test puis int("--5")
-    # levait ValueError a l'import.
-    try:
-        return int(raw)
-    except ValueError:
-        return raw
-
-
-# --- Telegram (Telethon, compte utilisateur Jonas) ---
-TELEGRAM_API_ID = _int_or_none(os.getenv("TELEGRAM_API_ID", ""))
-TELEGRAM_API_HASH = _env("TELEGRAM_API_HASH") or None
-TELEGRAM_SESSION_PATH = BASE_DIR / _env("TELEGRAM_SESSION_NAME", "omega_session")
-# Destinataire des messages : le @username du BOT Hermes (ou son ID numerique).
-# Volontairement SANS defaut : un ID utilisateur (le tien) enverrait les messages dans
-# "Messages enregistres" au lieu du bot.
-HERMES_TARGET = _parse_target(os.getenv("HERMES_TARGET", ""))
-if HERMES_TARGET is None and _env("HERMES_CHAT_ID"):
-    logger.warning(
-        "HERMES_CHAT_ID est obsolete et ignore : renseigne HERMES_TARGET=@username_du_bot dans .env"
-    )
-# Les vraies taches d'Hermes prennent 30 s a 2 min : defaut genereux.
-TELEGRAM_REPLY_TIMEOUT = _float_or_default(os.getenv("TELEGRAM_REPLY_TIMEOUT", ""), 180.0)
+# --- Pont Claude Code sur le VPS (SSH, session headless) ---
+VPS_HOST = _env("VPS_HOST")  # alias ~/.ssh/config ou IP ; vide = pont desactive
+# Chemin absolu obligatoire : ~/.local/bin n'est pas dans le PATH d'un SSH non interactif.
+VPS_CLAUDE_BIN = _env("VPS_CLAUDE_BIN", "/root/.local/bin/claude")
+VPS_WORKDIR = _env("VPS_WORKDIR", "/root")
+# Vide = on ne passe pas --permission-mode : les reglages ~/.claude du VPS s'appliquent.
+VPS_PERMISSION_MODE = _env("VPS_PERMISSION_MODE")
+# Delai d'INACTIVITE max (aucune ligne recue du flux) par tour. Les vraies taches de Claude Code
+# prennent de 30 s a plusieurs minutes.
+CLAUDE_REPLY_TIMEOUT = _float_or_default(os.getenv("CLAUDE_REPLY_TIMEOUT", ""), 300.0)
+# Consigne ajoutee au prompt systeme de Claude Code (reponses courtes, sans markdown : c'est lu
+# a voix haute). `none` dans .env = desactive (une valeur vide vaut le defaut, cf. _env).
+_DEFAULT_VOICE_PROMPT = (
+    "Tu réponds à l'oral via un assistant vocal : phrases courtes et naturelles, pas de markdown, "
+    "pas de listes à puces, pas de blocs de code sauf demande explicite. "
+    "Si tu fais une tâche, annonce brièvement le résultat."
+)
+_voice_prompt = _env("VPS_VOICE_PROMPT", _DEFAULT_VOICE_PROMPT)
+VPS_VOICE_PROMPT = "" if _voice_prompt.lower() == "none" else _voice_prompt
+# Persistance du session_id : la conversation survit a un redemarrage d'Omega.
+VPS_SESSION_FILE = BASE_DIR / "vps_session.json"
 
 # --- STT (faster-whisper) ---
 WHISPER_MODEL_SIZE = _env("WHISPER_MODEL_SIZE", "small")
@@ -103,7 +85,7 @@ OPENROUTER_API_KEY = _env("OPENROUTER_API_KEY") or None
 # sont recalculees au plus une fois par STATUS_CACHE_TTL secondes.
 STATUS_CACHE_TTL = _float_or_default(os.getenv("STATUS_CACHE_TTL", ""), 30.0)
 
-# --- Securite locale (anti-CSRF sur /chat /stt /tts : Hermes execute de VRAIES actions) ---
+# --- Securite locale (anti-CSRF sur /chat /stt /tts : Claude Code execute de VRAIES actions sur le VPS) ---
 # Secret partage backend <-> page : injecte dans index.html par GET /, renvoye par app.js dans
 # le header X-Omega-Token. Sans OMEGA_SECRET dans .env, un token aleatoire est genere a chaque
 # demarrage (suffisant en usage local ; fixe-le pour utiliser --reload ou curl).
@@ -115,10 +97,3 @@ TRUSTED_HOSTS = frozenset(
     | {h.strip().lower() for h in os.getenv("OMEGA_ALLOWED_HOSTS", "").split(",") if h.strip()}
 )
 
-
-def telegram_is_configured() -> bool:
-    return TELEGRAM_API_ID is not None and TELEGRAM_API_HASH is not None
-
-
-def hermes_target_is_configured() -> bool:
-    return HERMES_TARGET is not None

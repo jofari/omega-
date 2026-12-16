@@ -25,22 +25,22 @@
       <section class="omega-core">
         <canvas id="orb" width="320" height="320"></canvas>
         <button id="talk-btn" class="talk-btn">
-          <span id="talk-btn-label">Parler</span>
+          <span id="talk-btn-label">Cliquer pour parler</span>
         </button>
-        <p class="hint">Maintiens appuye pour parler, relache pour envoyer.</p>
+        <p class="hint">Clique (ou Espace) pour parler ; l'envoi part tout seul quand tu t'arretes. Re-clique pour arreter.</p>
       </section>
 
       <section class="omega-panel">
         <div class="panel-block">
-          <h2>Dernier echange</h2>
+          <h2>Echange en cours</h2>
           <div class="exchange">
             <div class="exchange-row">
               <span class="exchange-label">Toi</span>
               <p id="last-user">—</p>
             </div>
             <div class="exchange-row">
-              <span class="exchange-label">Hermes</span>
-              <p id="last-hermes">—</p>
+              <span class="exchange-label">Claude</span>
+              <p id="last-reply">—</p>
             </div>
           </div>
         </div>
@@ -49,15 +49,27 @@
           <h2>Cockpit</h2>
           <ul class="metrics">
             <li>
-              <span class="metric-label">Telegram</span>
-              <span class="metric-value" id="metric-telegram">—</span>
+              <span class="metric-label">VPS (Claude)</span>
+              <span class="metric-value" id="metric-vps">—</span>
+            </li>
+            <li>
+              <span class="metric-label">Session</span>
+              <span class="metric-value" id="metric-session">—</span>
+            </li>
+            <li>
+              <span class="metric-label">Dernier coût</span>
+              <span class="metric-value" id="metric-cost">—</span>
             </li>
             <li>
               <span class="metric-label">File d'attente</span>
               <span class="metric-value" id="metric-queue">—</span>
             </li>
             <li>
-              <span class="metric-label">Whisper (STT)</span>
+              <span class="metric-label">Reconnaissance</span>
+              <span class="metric-value" id="metric-engine">—</span>
+            </li>
+            <li>
+              <span class="metric-label">Whisper (secours)</span>
               <span class="metric-value" id="metric-stt">—</span>
             </li>
             <li>

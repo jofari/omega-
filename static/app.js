@@ -1,17 +1,35 @@
-// Omega — logique frontend : push-to-talk, pipeline STT -> chat -> TTS, cockpit.
+// Omega — logique frontend : ecoute en clic unique, STT -> chat (streaming) -> TTS phrase par phrase, cockpit.
 
 const talkBtn = document.getElementById("talk-btn");
 const talkBtnLabel = document.getElementById("talk-btn-label");
 const statusDot = document.getElementById("status-dot");
 const statusText = document.getElementById("status-text");
 const lastUserEl = document.getElementById("last-user");
-const lastHermesEl = document.getElementById("last-hermes");
-const metricTelegram = document.getElementById("metric-telegram");
+const lastReplyEl = document.getElementById("last-reply");
+const metricVps = document.getElementById("metric-vps");
+const metricSession = document.getElementById("metric-session");
+const metricCost = document.getElementById("metric-cost");
 const metricQueue = document.getElementById("metric-queue");
+const metricEngine = document.getElementById("metric-engine");
 const metricStt = document.getElementById("metric-stt");
 const metricClaude = document.getElementById("metric-claude");
 const metricOpenrouter = document.getElementById("metric-openrouter");
 const ttsAudio = document.getElementById("tts-audio");
+
+const SPEECH_LANG = "fr-FR";
+const TARGET_SAMPLE_RATE = 16000; // taux attendu par Whisper ; le backend reechantillonne sinon
+const FALLBACK_BUFFER_SIZE = 4096;
+const SILENCE_RMS_THRESHOLD = 0.015; // en dessous : silence (PCM float, -1..1)
+const SILENCE_STOP_MS = 1200; // silence apres la voix qui declenche l'envoi
+const NO_VOICE_TIMEOUT_MS = 8000; // aucune voix detectee : on abandonne
+const MAX_RECORD_MS = 30000; // plafond d'un enregistrement
+const SESSION_ID_SHORT = 8;
+const STATUS_POLL_MS = 5000;
+const EMPTY_TEXT = "—";
+
+const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
+
+metricEngine.textContent = SpeechRecognitionCtor ? "navigateur (en ligne)" : "Whisper local (secours)";
 
 // Token anti-CSRF injecte par le backend dans index.html ; sans lui, /chat /stt /tts repondent 403.
 const OMEGA_TOKEN = (document.querySelector('meta[name="omega-token"]') || {}).content || "";
@@ -36,12 +54,12 @@ async function readJson(res) {
 }
 
 const STATES = {
-  idle: { label: "pret", dot: "" },
-  listening: { label: "j'ecoute", dot: "listening" },
-  transcribing: { label: "je transcris", dot: "busy" },
-  thinking: { label: "en reflexion (Hermes)", dot: "busy" },
-  speaking: { label: "je reponds", dot: "speaking" },
-  error: { label: "erreur", dot: "error" },
+  idle: { label: "pret", btn: "Cliquer pour parler", dot: "" },
+  listening: { label: "j'ecoute", btn: "J'écoute…", dot: "listening" },
+  transcribing: { label: "je transcris", btn: "Je transcris…", dot: "busy" },
+  thinking: { label: "en reflexion (Claude VPS)", btn: "Claude réfléchit…", dot: "busy" },
+  speaking: { label: "je reponds", btn: "Je réponds…", dot: "speaking" },
+  error: { label: "erreur", btn: "Cliquer pour parler", dot: "error" },
 };
 
 let currentState = "idle";
@@ -51,20 +69,327 @@ function setState(name) {
   currentState = STATES[name] ? name : "idle";
   statusText.textContent = s.label;
   statusDot.className = "dot" + (s.dot ? ` ${s.dot}` : "");
+  talkBtnLabel.textContent = s.btn;
+  talkBtn.classList.toggle("listening", currentState === "listening");
+}
+
+// Etape 7 : efface transcription et reponse de l'ecran et libere l'audio ; aucun historique.
+function clearExchange() {
+  lastUserEl.textContent = EMPTY_TEXT;
+  lastReplyEl.textContent = EMPTY_TEXT;
+  releaseAudio();
 }
 
 function showError(message) {
-  lastHermesEl.textContent = message;
+  lastReplyEl.textContent = message;
   setState("error");
 }
 
-// --- Enregistrement micro (PCM brut -> WAV) ------------------------------------------------
+// --- Lecture audio (un blob mp3 par phrase) -------------------------------------------------
+
+let currentObjectUrl = null;
+
+function setAudioSource(url) {
+  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
+  currentObjectUrl = url;
+  ttsAudio.src = url;
+}
+
+function releaseAudio() {
+  if (currentObjectUrl) {
+    URL.revokeObjectURL(currentObjectUrl);
+    currentObjectUrl = null;
+  }
+  ttsAudio.removeAttribute("src");
+  ttsAudio.load();
+}
+
+// Resout a la fin de la lecture ou si ex.stopPlayback() est appele ; rejette si la lecture echoue.
+function playBlob(ex, blob) {
+  return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      ttsAudio.removeEventListener("ended", onEnded);
+      ttsAudio.removeEventListener("error", onError);
+      ex.stopPlayback = null;
+    };
+    const onEnded = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      reject(new Error("lecture audio impossible"));
+    };
+    ex.stopPlayback = () => {
+      cleanup();
+      resolve();
+    };
+    ttsAudio.addEventListener("ended", onEnded);
+    ttsAudio.addEventListener("error", onError);
+    setAudioSource(URL.createObjectURL(blob));
+    ttsAudio.play().catch((err) => {
+      cleanup();
+      reject(err);
+    });
+  });
+}
+
+async function fetchTts(text, signal) {
+  const res = await apiFetch("/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text }),
+    signal,
+  });
+  if (!res.ok) {
+    const data = await readJson(res);
+    throw new Error(data.error || `TTS HTTP ${res.status}`);
+  }
+  return res.blob();
+}
+
+// Retire le markdown residuel avant la synthese vocale.
+function cleanForSpeech(text) {
+  return text
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/[*_#`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// --- Echange : /chat en streaming + file de lecture TTS ------------------------------------
+
+let exchange = null; // echange en cours (un seul a la fois)
+
+function createExchange() {
+  return {
+    controller: new AbortController(),
+    items: [], // { text, blob: Promise<Blob>|null }
+    playIndex: 0,
+    streamDone: false,
+    cancelled: false,
+    reply: "",
+    played: 0,
+    lastTtsError: null,
+    stopPlayback: null,
+    wake: null,
+  };
+}
+
+function cancelExchange(ex) {
+  if (!ex || ex.cancelled) return;
+  ex.cancelled = true;
+  ex.controller.abort();
+  if (ex.stopPlayback) ex.stopPlayback();
+  try {
+    ttsAudio.pause();
+  } catch (err) {
+    /* ignore */
+  }
+  if (ex.wake) ex.wake();
+}
+
+// Lance (idempotent) la synthese de la phrase d'index idx.
+function prefetch(ex, idx) {
+  const item = ex.items[idx];
+  if (!item || item.blob) return;
+  item.blob = fetchTts(item.text, ex.controller.signal);
+  item.blob.catch(() => {}); // l'erreur est traitee quand la file arrive a cet element
+}
+
+// Garde la phrase en cours et la suivante en cours de synthese : pas de trou entre deux phrases.
+function pump(ex) {
+  prefetch(ex, ex.playIndex);
+  prefetch(ex, ex.playIndex + 1);
+}
+
+function enqueueSentence(ex, rawText) {
+  ex.reply = ex.reply ? `${ex.reply} ${rawText}` : rawText;
+  lastReplyEl.textContent = ex.reply;
+  const spoken = cleanForSpeech(rawText);
+  if (spoken) ex.items.push({ text: spoken, blob: null });
+  if (currentState === "thinking") setState("speaking");
+  pump(ex);
+  if (ex.wake) ex.wake();
+}
+
+// Lit les phrases strictement dans l'ordre ; une phrase en erreur est sautee.
+async function playLoop(ex) {
+  while (!ex.cancelled) {
+    if (ex.playIndex >= ex.items.length) {
+      if (ex.streamDone) return;
+      await new Promise((resolve) => {
+        ex.wake = resolve;
+      });
+      ex.wake = null;
+      continue;
+    }
+    pump(ex);
+    const item = ex.items[ex.playIndex];
+    try {
+      const blob = await item.blob;
+      if (ex.cancelled) return;
+      await playBlob(ex, blob);
+      if (!ex.cancelled) ex.played++;
+    } catch (err) {
+      if (ex.cancelled) return;
+      console.error(err);
+      ex.lastTtsError = err.message || String(err);
+    }
+    item.blob = null;
+    ex.playIndex++;
+  }
+}
+
+function handleChatEvent(ex, line) {
+  let evt;
+  try {
+    evt = JSON.parse(line);
+  } catch (err) {
+    return; // ligne illisible : ignoree
+  }
+  if (evt.type === "sentence" && typeof evt.text === "string" && evt.text.trim()) {
+    enqueueSentence(ex, evt.text.trim());
+  } else if (evt.type === "done") {
+    if (typeof evt.cost_usd === "number") metricCost.textContent = `$${evt.cost_usd.toFixed(2)}`;
+  } else if (evt.type === "error") {
+    throw new Error(evt.error || "erreur Claude");
+  }
+}
+
+async function readChatStream(ex, body) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let nl;
+    while ((nl = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, nl).trim();
+      buffer = buffer.slice(nl + 1);
+      if (line) handleChatEvent(ex, line);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) handleChatEvent(ex, buffer.trim());
+}
+
+async function runChat(text) {
+  cancelExchange(exchange);
+  const ex = createExchange();
+  exchange = ex;
+  lastUserEl.textContent = text;
+  lastReplyEl.textContent = EMPTY_TEXT;
+  setState("thinking");
+  const player = playLoop(ex);
+  try {
+    const res = await apiFetch("/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+      signal: ex.controller.signal,
+    });
+    const type = res.headers.get("Content-Type") || "";
+    if (!res.ok || type.includes("application/json") || !res.body) {
+      const data = await readJson(res);
+      throw new Error(data.error || "reponse /chat invalide");
+    }
+    await readChatStream(ex, res.body);
+  } catch (err) {
+    if (ex.cancelled) return;
+    console.error(err);
+    cancelExchange(ex);
+    showError(err.message || String(err));
+    return;
+  }
+  ex.streamDone = true;
+  if (ex.wake) ex.wake();
+  await player;
+  if (ex.cancelled || exchange !== ex) return;
+  exchange = null;
+  if (ex.items.length && !ex.played) {
+    showError(ex.lastTtsError || "synthese vocale impossible");
+    return;
+  }
+  clearExchange(); // lecture terminee : plus rien a l'ecran
+  setState("idle");
+}
+
+// --- STT navigateur (Web Speech API) -------------------------------------------------------
+
+let listener = null; // { stop(), abort() } pendant l'ecoute
+let listenSession = 0; // invalide les evenements tardifs d'une ecoute annulee
+
+function submitText(text) {
+  const clean = (text || "").trim();
+  if (!clean) {
+    setState("idle");
+    return;
+  }
+  runChat(clean);
+}
+
+function startSpeechListening(session) {
+  const rec = new SpeechRecognitionCtor();
+  rec.lang = SPEECH_LANG;
+  rec.interimResults = true;
+  rec.continuous = false;
+  rec.maxAlternatives = 1;
+  const live = () => session === listenSession;
+  let heard = "";
+  let sent = false;
+  let failed = false;
+
+  const send = (text) => {
+    if (sent) return;
+    sent = true;
+    submitText(text);
+  };
+
+  rec.onresult = (e) => {
+    if (!live() || sent) return;
+    let text = "";
+    for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
+    heard = text;
+    lastUserEl.textContent = text || EMPTY_TEXT;
+    if (e.results[e.results.length - 1].isFinal) send(text);
+  };
+  rec.onerror = (e) => {
+    if (!live()) return;
+    if (e.error === "no-speech" || e.error === "aborted") return; // onend repasse en idle
+    failed = true;
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      showError("micro refusé : autorise le micro pour ce site dans le navigateur");
+    } else if (e.error === "network") {
+      showError("reconnaissance vocale indisponible : pas de connexion au service en ligne");
+    } else {
+      showError(`reconnaissance vocale : ${e.error}`);
+    }
+  };
+  rec.onend = () => {
+    if (!live()) return;
+    listener = null;
+    if (sent || failed) return;
+    if (heard.trim()) send(heard); // fin sans resultat final mais avec du texte
+    else setState("idle");
+  };
+
+  listener = { stop: () => rec.stop(), abort: () => rec.abort() };
+  try {
+    rec.start();
+  } catch (err) {
+    listener = null;
+    console.error(err);
+    showError("reconnaissance vocale impossible : " + (err.message || err));
+  }
+}
+
+// --- Fallback : capture PCM brut -> WAV -> /stt, arret auto sur silence --------------------
 // Pas de MediaRecorder : il produit du WebM/Opus, que le backend ne saurait decoder qu'avec
 // PyAV, dont les DLL sont bloquees par Smart App Control sur ce poste. On capture le PCM brut
 // et on l'emballe en WAV 16 bits, que Python lit avec le module `wave` de la stdlib.
-
-const TARGET_SAMPLE_RATE = 16000; // taux attendu par Whisper ; le backend reechantillonne sinon
-const FALLBACK_BUFFER_SIZE = 4096;
 
 // Collecteur PCM execute dans le thread audio : il ne fait que recopier le buffer d'entree.
 const PCM_WORKLET_SRC = `
@@ -77,10 +402,6 @@ class PcmCollector extends AudioWorkletProcessor {
 }
 registerProcessor("pcm-collector", PcmCollector);
 `;
-
-let recorder = null; // { stop(): Promise<Blob|null> } pendant un enregistrement
-let recording = false; // vrai des l'appui (meme pendant la demande de permission micro)
-let recordSession = 0; // invalide un demarrage arrive apres un relachement
 
 function encodeWav(chunks, sampleRate) {
   let total = 0;
@@ -112,7 +433,14 @@ function encodeWav(chunks, sampleRate) {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-async function createRecorder(stream) {
+function rmsOf(samples) {
+  let sum = 0;
+  for (let i = 0; i < samples.length; i++) sum += samples[i] * samples[i];
+  return Math.sqrt(sum / samples.length);
+}
+
+// onChunk(Float32Array) est appele pour chaque buffer capture.
+async function createRecorder(stream, onChunk) {
   let ctx;
   try {
     ctx = new AudioContext({ sampleRate: TARGET_SAMPLE_RATE });
@@ -122,6 +450,10 @@ async function createRecorder(stream) {
   const sampleRate = ctx.sampleRate; // lu avant close(), qui precede l'encodage
   const source = ctx.createMediaStreamSource(stream);
   const chunks = [];
+  const collect = (data) => {
+    chunks.push(data);
+    onChunk(data);
+  };
   // Gain a zero vers la sortie : un noeud non relie a la destination n'est pas traite par le
   // graphe audio, mais on ne veut surtout pas reentendre le micro (larsen).
   const sink = ctx.createGain();
@@ -137,12 +469,12 @@ async function createRecorder(stream) {
       URL.revokeObjectURL(url);
     }
     node = new AudioWorkletNode(ctx, "pcm-collector");
-    node.port.onmessage = (e) => chunks.push(e.data);
+    node.port.onmessage = (e) => collect(e.data);
   } catch (err) {
     // Navigateur sans AudioWorklet : ScriptProcessor, deprecie mais universel.
     console.warn("AudioWorklet indisponible, repli sur ScriptProcessor", err);
     node = ctx.createScriptProcessor(FALLBACK_BUFFER_SIZE, 1, 1);
-    node.onaudioprocess = (e) => chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+    node.onaudioprocess = (e) => collect(new Float32Array(e.inputBuffer.getChannelData(0)));
   }
   source.connect(node);
   node.connect(sink);
@@ -150,7 +482,7 @@ async function createRecorder(stream) {
   let stopped = false;
   return {
     async stop() {
-      if (stopped) return null; // stopRecording est idempotent, celui-ci doit l'etre aussi
+      if (stopped) return null; // idempotent
       stopped = true;
       if (node.port) node.port.onmessage = null;
       else node.onaudioprocess = null;
@@ -172,315 +504,150 @@ async function createRecorder(stream) {
   };
 }
 
-async function startRecording() {
-  if (recording) return;
-  recording = true;
-  const session = ++recordSession;
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (err) {
-    recording = false;
-    console.error(err);
-    showError("micro inaccessible : " + (err.message || err));
-    return;
-  }
-  if (!recording || session !== recordSession) {
-    // Relache pendant la demande de permission : on ne laisse pas le micro ouvert.
-    stream.getTracks().forEach((t) => t.stop());
-    return;
-  }
-  stopTtsPlayback(); // barge-in : on coupe la reponse en cours (et le micro ne l'entend pas)
-
-  let rec;
-  try {
-    rec = await createRecorder(stream);
-  } catch (err) {
-    recording = false;
-    stream.getTracks().forEach((t) => t.stop());
-    console.error(err);
-    showError("enregistrement impossible : " + (err.message || err));
-    return;
-  }
-  // createRecorder est asynchrone (chargement du worklet) : un relachement a pu arriver avant.
-  if (!recording || session !== recordSession) {
-    await rec.stop();
-    return;
-  }
-  recorder = rec;
-  setState("listening");
-  talkBtn.classList.add("recording");
-  talkBtnLabel.textContent = "...";
-}
-
-// Idempotent : peut etre appele plusieurs fois (pointerup + lostpointercapture + blur...).
-async function stopRecording() {
-  if (!recording) return null;
-  recording = false;
-  talkBtn.classList.remove("recording");
-  talkBtnLabel.textContent = "Parler";
-  const rec = recorder;
-  recorder = null;
-  if (!rec) {
-    // Relache avant que le recorder soit pret : startRecording s'occupe du nettoyage.
-    if (currentState === "listening") setState("idle");
-    return null;
-  }
+async function transcribeAndSend(blob, session) {
   setState("transcribing");
-  let blob = null;
   try {
-    blob = await rec.stop();
-  } catch (err) {
-    console.error(err);
-  }
-  // Appui trop bref (aucun echantillon) ou echec : sans ce garde-fou l'UI resterait sur
-  // "transcribing", l'appelant ne declenchant pipeline() que sur un blob non vide.
-  if (!blob || blob.size === 0) {
-    setState("idle");
-    return null;
-  }
-  return blob;
-}
-
-// --- Lecture TTS (streaming MediaSource si possible, sinon blob complet) -------------------
-
-let currentObjectUrl = null;
-let playback = null; // session de lecture en cours : { cancel() }
-
-function stopTtsPlayback() {
-  if (playback) {
-    const p = playback;
-    playback = null;
-    p.cancel();
-  }
-  try {
-    ttsAudio.pause();
-  } catch (err) {
-    /* ignore */
-  }
-}
-
-function setAudioSource(url) {
-  if (currentObjectUrl) URL.revokeObjectURL(currentObjectUrl);
-  currentObjectUrl = url;
-  ttsAudio.src = url;
-}
-
-function once(target, type) {
-  return new Promise((resolve) => target.addEventListener(type, resolve, { once: true }));
-}
-
-function canStreamMp3() {
-  return (
-    typeof MediaSource !== "undefined" &&
-    typeof MediaSource.isTypeSupported === "function" &&
-    MediaSource.isTypeSupported("audio/mpeg")
-  );
-}
-
-function appendChunk(sourceBuffer, chunk) {
-  return new Promise((resolve, reject) => {
-    const cleanup = () => {
-      sourceBuffer.removeEventListener("updateend", onEnd);
-      sourceBuffer.removeEventListener("error", onErr);
-    };
-    const onEnd = () => {
-      cleanup();
-      resolve();
-    };
-    const onErr = () => {
-      cleanup();
-      reject(new Error("SourceBuffer error"));
-    };
-    sourceBuffer.addEventListener("updateend", onEnd);
-    sourceBuffer.addEventListener("error", onErr);
-    try {
-      sourceBuffer.appendBuffer(chunk);
-    } catch (err) {
-      cleanup();
-      reject(err);
-    }
-  });
-}
-
-// Relaie le flux mp3 dans un MediaSource : la lecture demarre au 1er chunk recu,
-// sans attendre la fin de la synthese.
-async function streamIntoAudio(body, signal) {
-  const mediaSource = new MediaSource();
-  setAudioSource(URL.createObjectURL(mediaSource));
-  await once(mediaSource, "sourceopen");
-  const sourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
-  const reader = body.getReader();
-  let playPromise = null;
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done || signal.aborted || mediaSource.readyState !== "open") break;
-      await appendChunk(sourceBuffer, value);
-      if (!playPromise) {
-        playPromise = ttsAudio.play();
-        playPromise.catch(() => {}); // remonte plus bas, une fois le flux consomme
-      }
-    }
-    if (mediaSource.readyState === "open") {
-      if (sourceBuffer.updating) await once(sourceBuffer, "updateend");
-      mediaSource.endOfStream();
-    }
-  } catch (err) {
-    reader.cancel().catch(() => {});
-    if (!signal.aborted && mediaSource.readyState === "open") {
-      try {
-        mediaSource.endOfStream("network");
-      } catch (e) {
-        /* ignore */
-      }
-    }
-    throw err;
-  }
-  if (!playPromise) throw new Error("aucun audio recu");
-  await playPromise; // un refus d'autoplay devient une erreur visible
-}
-
-// Synthetise et lit `text`. Resout a la fin de la lecture (ou si elle est interrompue),
-// rejette si la synthese ou la lecture echoue.
-async function speak(text) {
-  stopTtsPlayback();
-  const controller = new AbortController();
-  let settle;
-  const done = new Promise((resolve, reject) => {
-    settle = { resolve, reject };
-  });
-  const onEnded = () => settle.resolve();
-  const onError = () => settle.reject(new Error("lecture audio impossible"));
-  ttsAudio.addEventListener("ended", onEnded);
-  ttsAudio.addEventListener("error", onError);
-  const session = {
-    cancel() {
-      controller.abort();
-      settle.resolve();
-    },
-  };
-  playback = session;
-  try {
-    const res = await apiFetch("/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-      signal: controller.signal,
-    });
-    if (!res.ok) {
-      const data = await readJson(res);
-      throw new Error(data.error || `TTS HTTP ${res.status}`);
-    }
-    if (canStreamMp3() && res.body) {
-      await streamIntoAudio(res.body, controller.signal);
-    } else {
-      // Repli (navigateur sans MediaSource mp3) : tout telecharger puis lire.
-      const blob = await res.blob();
-      setAudioSource(URL.createObjectURL(blob));
-      await ttsAudio.play();
-    }
-    await done;
-  } catch (err) {
-    if (!controller.signal.aborted) throw err; // sinon : interrompu volontairement
-  } finally {
-    ttsAudio.removeEventListener("ended", onEnded);
-    ttsAudio.removeEventListener("error", onError);
-    if (playback === session) playback = null;
-  }
-}
-
-// --- Pipeline voix : STT -> chat (Hermes) -> TTS ------------------------------------------
-
-async function pipeline(blob) {
-  try {
-    setState("transcribing");
     const form = new FormData();
     form.append("file", blob, "speech.wav");
-    const sttRes = await apiFetch("/stt", { method: "POST", body: form });
-    const sttData = await readJson(sttRes);
-    if (sttData.error) {
-      showError(sttData.error);
+    const res = await apiFetch("/stt", { method: "POST", body: form });
+    const data = await readJson(res);
+    if (session !== listenSession) return; // nouveau clic pendant la transcription
+    if (data.error) {
+      showError(data.error);
       return;
     }
-    const text = (sttData.text || "").trim();
-    lastUserEl.textContent = text || "(vide)";
-    if (!text) {
-      setState("idle");
-      return;
-    }
-
-    setState("thinking");
-    const chatRes = await apiFetch("/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-    const chatData = await readJson(chatRes);
-    if (chatData.error) {
-      showError(chatData.error);
-      return;
-    }
-
-    const reply = chatData.reply || "";
-    lastHermesEl.textContent = reply;
-    if (!reply.trim()) {
-      setState("idle");
-      return;
-    }
-
-    setState("speaking");
-    await speak(reply);
-    if (currentState === "speaking") setState("idle"); // sauf si l'utilisateur a repris la parole
+    submitText(data.text);
   } catch (err) {
     console.error(err);
+    if (session !== listenSession) return;
     showError(err.message || String(err));
   }
 }
 
-// --- Push-to-talk (Pointer Events : souris, tactile, stylet) -------------------------------
-// L'enregistrement s'arrete sur pointerup, mais aussi pointercancel / pointerleave /
-// lostpointercapture / perte de focus : relacher hors du bouton ne laisse plus le micro
-// ouvert avec l'UI figee sur « j'ecoute ».
+async function startWavListening(session) {
+  const live = () => session === listenSession;
+  let rec = null;
+  let finished = false;
+  let voiceSeen = false;
+  let lastVoiceAt = 0;
+  const timers = [];
 
-function onPressStart(e) {
-  if (e.button !== undefined && e.button !== 0) return; // bouton principal uniquement
-  e.preventDefault();
-  try {
-    talkBtn.setPointerCapture(e.pointerId); // relacher n'importe ou termine l'enregistrement
-  } catch (err) {
-    /* ignore */
-  }
-  startRecording();
-}
-
-async function onPressEnd(e) {
-  if (e && e.pointerId !== undefined && talkBtn.hasPointerCapture && talkBtn.hasPointerCapture(e.pointerId)) {
-    try {
-      talkBtn.releasePointerCapture(e.pointerId);
-    } catch (err) {
-      /* ignore */
+  // send=true : on transcrit ce qui a ete capture ; false : on jette.
+  const finish = async (send) => {
+    if (finished) return;
+    finished = true;
+    timers.forEach(clearTimeout);
+    const wasLive = live();
+    if (wasLive) listener = null;
+    if (!rec) {
+      if (wasLive) setState("idle"); // arret avant que le micro soit pret : rien a envoyer
+      return;
     }
+    let blob = null;
+    try {
+      blob = await rec.stop();
+    } catch (err) {
+      console.error(err);
+    }
+    if (!wasLive || !live()) return;
+    if (send && blob && blob.size > 0 && voiceSeen) transcribeAndSend(blob, session);
+    else setState("idle");
+  };
+
+  listener = { stop: () => finish(true), abort: () => finish(false) };
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (err) {
+    if (!finished) {
+      finished = true;
+      listener = null;
+      showError("micro refusé ou inaccessible : " + (err.message || err));
+    }
+    return;
   }
-  const blob = await stopRecording();
-  if (blob && blob.size > 0) pipeline(blob);
-  else if (blob) setState("idle");
+  if (finished) {
+    stream.getTracks().forEach((t) => t.stop());
+    return;
+  }
+
+  const onChunk = (data) => {
+    if (finished) return;
+    const now = performance.now();
+    if (rmsOf(data) >= SILENCE_RMS_THRESHOLD) {
+      voiceSeen = true;
+      lastVoiceAt = now;
+    } else if (voiceSeen && now - lastVoiceAt >= SILENCE_STOP_MS) {
+      finish(true);
+    }
+  };
+  try {
+    rec = await createRecorder(stream, onChunk);
+  } catch (err) {
+    stream.getTracks().forEach((t) => t.stop());
+    if (!finished) {
+      finished = true;
+      listener = null;
+      console.error(err);
+      showError("enregistrement impossible : " + (err.message || err));
+    }
+    return;
+  }
+  if (finished) {
+    await rec.stop(); // arret demande pendant le chargement du worklet
+    return;
+  }
+  timers.push(
+    setTimeout(() => {
+      if (!voiceSeen) finish(false);
+    }, NO_VOICE_TIMEOUT_MS),
+    setTimeout(() => finish(true), MAX_RECORD_MS)
+  );
 }
 
-talkBtn.addEventListener("pointerdown", onPressStart);
-talkBtn.addEventListener("pointerup", onPressEnd);
-talkBtn.addEventListener("pointercancel", onPressEnd);
-talkBtn.addEventListener("pointerleave", onPressEnd);
-talkBtn.addEventListener("lostpointercapture", onPressEnd);
-talkBtn.addEventListener("contextmenu", (e) => e.preventDefault()); // appui long mobile
-// Sur blur, on ne coupe que si l'enregistrement a vraiment demarre : le prompt de permission
-// micro fait perdre le focus a la fenetre pendant que getUserMedia est en attente, et couper
-// a ce moment annulait le 1er enregistrement sans feedback (a chaque chargement de page).
-window.addEventListener("blur", () => {
-  if (recorder) onPressEnd();
+// --- Commande : un clic = ecouter / arreter / couper la reponse et reecouter ----------------
+
+function startListening() {
+  if (listener) {
+    listener.abort();
+    listener = null;
+  }
+  const session = ++listenSession;
+  setState("listening");
+  if (SpeechRecognitionCtor) startSpeechListening(session);
+  else startWavListening(session);
+}
+
+function onTalkClick() {
+  if (currentState === "listening") {
+    if (listener) listener.stop();
+    else setState("idle");
+    return;
+  }
+  if (exchange) {
+    cancelExchange(exchange);
+    exchange = null;
+    clearExchange(); // barge-in : on coupe la reponse et on efface l'ecran
+  }
+  startListening();
+}
+
+talkBtn.addEventListener("click", onTalkClick);
+
+function isTypingTarget(el) {
+  return !!el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName));
+}
+
+// Espace = clic. keydown ET keyup sont neutralises : Firefox declenche le « click » d'un bouton
+// focalise sur keyup, ce qui doublerait l'action.
+document.addEventListener("keydown", (e) => {
+  if (e.code !== "Space" || isTypingTarget(e.target)) return;
+  e.preventDefault();
+  if (!e.repeat) onTalkClick();
 });
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) onPressEnd();
+document.addEventListener("keyup", (e) => {
+  if (e.code === "Space" && !isTypingTarget(e.target)) e.preventDefault();
 });
 
 // --- Cockpit -------------------------------------------------------------------------------
@@ -491,9 +658,11 @@ async function refreshStatus() {
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
 
-    if (!data.telegram_configured) metricTelegram.textContent = "à configurer";
-    else if (!data.hermes_target_configured) metricTelegram.textContent = "HERMES_TARGET manquant";
-    else metricTelegram.textContent = "configuré";
+    const vps = data.vps || {};
+    if (!data.vps_configured) metricVps.textContent = "non configuré";
+    else metricVps.textContent = vps.host ? `configuré (${vps.host})` : "configuré";
+    metricSession.textContent = vps.session_id ? String(vps.session_id).slice(0, SESSION_ID_SHORT) : "nouvelle";
+    metricCost.textContent = typeof vps.last_cost_usd === "number" ? `$${vps.last_cost_usd.toFixed(2)}` : "—";
 
     const pending = data.queue.pending_chat_requests;
     metricQueue.textContent = pending > 0 ? `${pending} en cours` : "inactif";
@@ -507,24 +676,16 @@ async function refreshStatus() {
     const or = data.metrics.openrouter;
     metricOpenrouter.textContent =
       or.status === "ok" ? JSON.stringify(or.detail) : (or.detail || "à configurer");
-
-    // Uniquement au repos : pendant un echange (transcription, reflexion, lecture) ou apres
-    // une erreur, le poll ecraserait le texte live (nouvelle transcription, message d'erreur)
-    // par l'ancien echange.
-    if (data.queue.last_exchange && currentState === "idle") {
-      lastUserEl.textContent = data.queue.last_exchange.user;
-      lastHermesEl.textContent = data.queue.last_exchange.hermes;
-    }
   } catch (err) {
-    metricTelegram.textContent = "indisponible";
+    metricVps.textContent = "indisponible";
   }
 }
 
 setState("idle");
 refreshStatus();
-setInterval(refreshStatus, 5000);
+setInterval(refreshStatus, STATUS_POLL_MS);
 
-// Orbe violette animee (canvas), purement decoratif.
+// Orbe violette animee (canvas), purement decorative.
 const canvas = document.getElementById("orb");
 const ctx = canvas.getContext("2d");
 let t = 0;

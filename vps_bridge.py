@@ -1,0 +1,392 @@
+"""Pont Omega -> Claude Code sur le VPS, via UNE session SSH persistante en streaming.
+
+Un seul process `ssh ... claude -p --input-format stream-json --output-format stream-json`
+reste vivant : chaque message est une ligne JSON ecrite sur son stdin, la reponse revient en
+NDJSON et est decoupee en phrases completes (pour le TTS). Le demarrage de Claude Code
+(~3 s) n'est paye qu'une fois.
+
+Le texte de l'utilisateur transite UNIQUEMENT par stdin (json.dumps) : jamais dans la ligne
+de commande distante, donc pas d'injection shell. La conversation survit a un redemarrage
+(--resume + VPS_SESSION_FILE) et a la mort du process (relance automatique avec --resume).
+"""
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import re
+import shlex
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+
+from config import (
+    CLAUDE_REPLY_TIMEOUT,
+    VPS_CLAUDE_BIN,
+    VPS_HOST,
+    VPS_PERMISSION_MODE,
+    VPS_SESSION_FILE,
+    VPS_VOICE_PROMPT,
+    VPS_WORKDIR,
+)
+
+logger = logging.getLogger("omega.vps")
+
+# OpenSSH natif Windows de preference : le ssh de Git for Windows (souvent en tete du PATH)
+# n'utilise pas ~/.ssh de l'utilisateur de la meme facon et echoue en publickey.
+_WIN_SSH = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe")
+SSH_BIN = _WIN_SSH if os.path.isfile(_WIN_SSH) else "ssh"
+SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30")
+SESSION_ID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SESSION_LOST_MARKERS = ("no conversation found", "session not found", "no session found")
+ERROR_SNIPPET_LEN = 300
+SHORT_ID_LEN = 8
+STREAM_LIMIT = 16 * 1024 * 1024  # la ligne `system` init peut etre tres grosse
+STDERR_KEEP = 4096
+DEATH_WAIT = 2.0  # attente (s) de la fin du process / de stderr apres un EOF
+CLOSE_WAIT = 5.0
+
+_SENTENCE_END = re.compile(r"[.!?…:]+[\"'»)\]]*(?=\s)|\n+")
+_BULLET_ONLY = re.compile(r"^(?:[-*•]|\d+[.)])$")
+_TRAILING_WORD = re.compile(r"(\w+)\.$")
+_ABBREVIATIONS = frozenset({"etc", "mr", "mme", "mlle", "dr", "pr", "st", "ex", "cf", "env", "vs"})
+
+
+class BridgeError(RuntimeError):
+    """Echec du pont : SSH, Claude Code ou reponse illisible."""
+
+
+class _SessionLost(Exception):
+    """--resume pointe vers une conversation que le VPS ne connait plus (interne)."""
+
+
+@dataclass
+class _Proc:
+    proc: asyncio.subprocess.Process
+    resumed: bool
+    stderr: bytearray = field(default_factory=bytearray)
+    stderr_task: asyncio.Task | None = None
+
+
+_lock = asyncio.Lock()
+_current: _Proc | None = None
+_last_cost_usd: float | None = None
+
+
+def _load_session_id() -> str | None:
+    try:
+        data = json.loads(VPS_SESSION_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        logger.warning("Lecture de %s impossible : %s", VPS_SESSION_FILE.name, exc)
+        return None
+    session_id = data.get("session_id") if isinstance(data, dict) else None
+    return session_id if isinstance(session_id, str) and SESSION_ID_RE.match(session_id) else None
+
+
+def _save_session_id(session_id: str | None) -> None:
+    try:
+        VPS_SESSION_FILE.write_text(json.dumps({"session_id": session_id}), encoding="utf-8")
+    except OSError as exc:
+        logger.warning("Ecriture de %s impossible : %s", VPS_SESSION_FILE.name, exc)
+
+
+_session_id: str | None = _load_session_id()
+
+
+def is_configured() -> bool:
+    return bool(VPS_HOST)
+
+
+def status() -> dict:
+    return {
+        "host": VPS_HOST or None,
+        "session_id": _session_id[:SHORT_ID_LEN] if _session_id else None,
+        "last_cost_usd": _last_cost_usd,
+        "connected": _current is not None and _current.proc.returncode is None,
+    }
+
+
+# --- Decoupage en phrases ------------------------------------------------------------------
+
+
+def _clean(text: str) -> str:
+    """Retire le markdown residuel (le TTS le lirait a voix haute) et normalise les espaces."""
+    text = re.sub(r"[*`]+", "", text)
+    text = re.sub(r"^\s*(?:#+|[-•>])\s+", "", text)
+    return " ".join(text.split())
+
+
+def _split_sentences(buf: str) -> tuple[list[str], str]:
+    """Renvoie (phrases completes nettoyees, reste non termine).
+
+    Fin de phrase = `.!?…:` suivi d'un espace, ou un saut de ligne. `3.5` n'est pas coupe
+    (pas d'espace apres le point) ; les abreviations courantes (etc., Mme...) et les puces
+    numerotees seules (`1.`) sont fusionnees avec la suite.
+    """
+    sentences: list[str] = []
+    start = 0
+    for match in _SENTENCE_END.finditer(buf):
+        stripped = buf[start:match.end()].strip()
+        if match.group().startswith("."):
+            word = _TRAILING_WORD.search(stripped)
+            if word and word.group(1).lower() in _ABBREVIATIONS:
+                continue
+        if _BULLET_ONLY.match(stripped):
+            continue
+        cleaned = _clean(stripped)
+        if cleaned:
+            sentences.append(cleaned)
+        start = match.end()
+    return sentences, buf[start:]
+
+
+def _flush(buf: str) -> list[str]:
+    sentences, rest = _split_sentences(buf)
+    tail = _clean(rest)
+    return sentences + [tail] if tail else sentences
+
+
+# --- Process persistant --------------------------------------------------------------------
+
+
+def _remote_command(session_id: str | None) -> str:
+    parts = [
+        "cd", shlex.quote(VPS_WORKDIR), "&&", shlex.quote(VPS_CLAUDE_BIN), "-p",
+        "--input-format", "stream-json", "--output-format", "stream-json",
+        "--verbose", "--include-partial-messages",
+    ]
+    if session_id:
+        if not SESSION_ID_RE.match(session_id):
+            raise BridgeError("session_id invalide")
+        parts += ["--resume", shlex.quote(session_id)]
+    if VPS_VOICE_PROMPT:
+        # base64 : les accents ne survivent pas toujours a la ligne de commande Windows -> ssh.
+        encoded = base64.b64encode(VPS_VOICE_PROMPT.encode("utf-8")).decode("ascii")
+        parts += ["--append-system-prompt", f'"$(printf %s {encoded} | base64 -d)"']
+    if VPS_PERMISSION_MODE:
+        parts += ["--permission-mode", shlex.quote(VPS_PERMISSION_MODE)]
+    return " ".join(parts)
+
+
+async def _drain_stderr(p: _Proc) -> None:
+    """Vide stderr en continu (un pipe plein bloquerait ssh) en gardant les derniers octets."""
+    try:
+        while chunk := await p.proc.stderr.read(1024):
+            p.stderr += chunk
+            del p.stderr[:-STDERR_KEEP]
+    except (OSError, ValueError):
+        pass
+
+
+def _stderr_text(p: _Proc) -> str:
+    return bytes(p.stderr).decode("utf-8", "replace").strip()[-ERROR_SNIPPET_LEN:]
+
+
+async def _spawn(session_id: str | None) -> _Proc:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            SSH_BIN, *SSH_OPTIONS, VPS_HOST, _remote_command(session_id),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            limit=STREAM_LIMIT,
+        )
+    except OSError as exc:
+        raise BridgeError(f"Lancement de ssh impossible : {exc}") from exc
+    p = _Proc(proc=proc, resumed=session_id is not None)
+    p.stderr_task = asyncio.create_task(_drain_stderr(p))
+    logger.info("Session Claude VPS lancée (%s)", f"resume {session_id[:SHORT_ID_LEN]}" if session_id else "nouvelle")
+    return p
+
+
+async def _kill(p: _Proc) -> None:
+    if p.proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            p.proc.kill()
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(p.proc.wait(), DEATH_WAIT)
+    if p.stderr_task and not p.stderr_task.done():
+        p.stderr_task.cancel()
+
+
+async def _kill_current() -> None:
+    global _current
+    if _current is not None:
+        p, _current = _current, None
+        await _kill(p)
+
+
+async def _ensure(fresh: bool = False) -> _Proc:
+    """Process vivant (relance au besoin). `fresh` : repart sans --resume."""
+    global _current
+    if _current is not None and _current.proc.returncode is None and not fresh:
+        return _current
+    await _kill_current()
+    _current = await _spawn(None if fresh else _session_id)
+    return _current
+
+
+async def start() -> None:
+    """Pre-lance la session au demarrage d'Omega ; ne bloque ni ne leve jamais."""
+    if not is_configured():
+        return
+    try:
+        async with _lock:
+            await _ensure()
+    except Exception as exc:
+        logger.warning("Pré-lancement de la session Claude VPS impossible : %s", exc)
+
+
+async def close() -> None:
+    """Arret propre : ferme stdin (Claude Code quitte), puis tue le process s'il traine."""
+    global _current
+    async with _lock:
+        if _current is None:
+            return
+        p, _current = _current, None
+        with contextlib.suppress(Exception):
+            p.proc.stdin.close()
+        try:
+            await asyncio.wait_for(p.proc.wait(), CLOSE_WAIT)
+        except asyncio.TimeoutError:
+            pass
+        await _kill(p)
+
+
+# --- Un tour de conversation ---------------------------------------------------------------
+
+
+async def _read_event(p: _Proc) -> dict | None:
+    """Prochain evenement JSON de stdout ; None a l'EOF. Delai d'INACTIVITE : chaque ligne
+    recue (delta de texte, appel d'outil...) remet le compteur CLAUDE_REPLY_TIMEOUT a zero."""
+    while True:
+        try:
+            line = await asyncio.wait_for(p.proc.stdout.readline(), CLAUDE_REPLY_TIMEOUT)
+        except asyncio.TimeoutError:
+            await _kill(p)  # relance avec --resume au tour suivant
+            raise TimeoutError(
+                f"Claude n'a rien envoyé pendant {CLAUDE_REPLY_TIMEOUT:.0f} s (connexion SSH coupée ?)"
+            ) from None
+        except ValueError as exc:
+            await _kill(p)  # flux desynchronise
+            raise BridgeError(f"Ligne de flux Claude illisible : {exc}") from exc
+        if not line:
+            return None
+        try:
+            event = json.loads(line)
+        except ValueError:
+            logger.debug("Ligne stdout non-JSON ignorée : %r", line[:100])
+            continue
+        if isinstance(event, dict):
+            return event
+        logger.debug("Événement non-objet ignoré")
+
+
+def _session_lost(*texts: str) -> bool:
+    blob = " ".join(texts).lower()
+    return any(marker in blob for marker in SESSION_LOST_MARKERS)
+
+
+async def _death(p: _Proc, nothing_emitted: bool) -> Exception:
+    """Exception a lever quand le process est mort pendant un tour."""
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(p.proc.wait(), DEATH_WAIT)
+    if p.stderr_task:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(asyncio.shield(p.stderr_task), DEATH_WAIT)
+    await _kill(p)
+    err = _stderr_text(p)
+    if p.resumed and nothing_emitted and _session_lost(err):
+        return _SessionLost()
+    return BridgeError(f"Connexion à Claude VPS interrompue : {err or 'connexion SSH impossible'}")
+
+
+async def _turn(p: _Proc, payload: bytes) -> AsyncIterator[str]:
+    global _session_id, _last_cost_usd
+    emitted = False
+    try:
+        p.proc.stdin.write(payload)
+        await p.proc.stdin.drain()
+    except OSError:
+        raise await _death(p, True) from None
+
+    buf = ""
+    got_delta = False
+    while True:
+        event = await _read_event(p)
+        if event is None:
+            raise await _death(p, not emitted)
+        etype = event.get("type")
+
+        if etype == "stream_event":
+            if event.get("parent_tool_use_id"):  # texte d'un sous-agent : pas pour la voix
+                continue
+            inner = event.get("event") or {}
+            if inner.get("type") == "message_start" and got_delta:
+                buf += "\n"  # nouveau message assistant dans le meme tour (apres un outil)
+            elif inner.get("type") == "content_block_delta":
+                delta = inner.get("delta") or {}
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    got_delta = True
+                    buf += delta["text"]
+                    sentences, buf = _split_sentences(buf)
+                    for sentence in sentences:
+                        emitted = True
+                        yield sentence
+
+        elif etype == "result":
+            result_text = str(event.get("result") or "")
+            if event.get("is_error"):
+                if p.resumed and not emitted and _session_lost(result_text, str(event.get("errors") or ""), _stderr_text(p)):
+                    raise _SessionLost()
+                raise BridgeError(f"Claude VPS en échec : {result_text.strip()[:ERROR_SNIPPET_LEN] or 'erreur inconnue'}")
+            new_id = event.get("session_id")
+            if isinstance(new_id, str) and SESSION_ID_RE.match(new_id) and new_id != _session_id:
+                _session_id = new_id
+                _save_session_id(new_id)
+            cost = event.get("total_cost_usd")
+            _last_cost_usd = float(cost) if isinstance(cost, (int, float)) else None
+            # Sans streaming (aucun delta), on retombe sur le texte final.
+            tail = _flush(buf if got_delta else result_text)
+            if not tail and not emitted:
+                raise BridgeError("Claude a renvoyé une réponse vide")
+            for sentence in tail:
+                yield sentence
+            return
+
+
+async def ask_stream(text: str) -> AsyncIterator[str]:
+    """Envoie `text` a Claude Code et yield la reponse phrase par phrase, au fil de l'eau.
+
+    Un tour a la fois (verrou). Si la conversation reprise est introuvable, une seule
+    relance sans --resume est tentee. Tout echec/annulation en cours de tour tue le process
+    (flux desynchronise) : il repart avec --resume au tour suivant.
+    """
+    global _session_id
+    if not is_configured():
+        raise BridgeError("VPS non configuré — renseigne VPS_HOST dans .env")
+    payload = (
+        json.dumps({"type": "user", "message": {"role": "user", "content": text}}, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    async with _lock:
+        fresh = False
+        for _ in range(2):
+            p = await _ensure(fresh)
+            try:
+                async for sentence in _turn(p, payload):
+                    yield sentence
+                return
+            except _SessionLost:
+                logger.warning("Session %s introuvable sur le VPS : nouvelle conversation", (_session_id or "?")[:SHORT_ID_LEN])
+                _session_id = None
+                _save_session_id(None)
+                fresh = True
+            except BridgeError:
+                raise
+            except BaseException:
+                await _kill_current()
+                raise
+        raise BridgeError("Impossible de démarrer une session Claude sur le VPS")

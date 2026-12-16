@@ -1,4 +1,4 @@
-"""Omega — backend FastAPI local : STT, TTS, pont Telegram vers Hermes, cockpit.
+"""Omega — backend FastAPI local : STT, TTS, pont SSH vers Claude Code (VPS), cockpit.
 
 Regle n°1 (fluidite) : rien de bloquant dans l'event loop. Le CPU (Whisper), les
 subprocess et les appels HTTP synchrones tournent dans des threads ; le TTS est streame.
@@ -15,14 +15,14 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from html import escape
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -35,12 +35,10 @@ from config import (
     TMP_DIR,
     TRUSTED_HOSTS,
     force_utf8_console,
-    hermes_target_is_configured,
-    telegram_is_configured,
 )
 import stt
-import telegram_client
 import tts
+import vps_bridge
 
 force_utf8_console()  # console Windows cp1252 : accents dans les logs/exceptions sans crash
 
@@ -61,7 +59,7 @@ class TTSRequest(BaseModel):
 # --- Etat cockpit (en memoire, best-effort) ---
 _state = {
     "pending_chat_requests": 0,
-    "last_exchange": None,  # {"user": str, "hermes": str, "at": float}
+    "last_exchange": None,  # {"at": float} : horodatage seul, jamais le texte des echanges
 }
 
 
@@ -81,8 +79,11 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Warm-up Whisper dans un thread daemon : le serveur repond tout de suite, la 1re requete
     # /stt ne paie pas le chargement du modele, et un arret n'attend pas la fin du chargement.
     threading.Thread(target=stt.warm_up, name="whisper-warmup", daemon=True).start()
-    yield
-    await telegram_client.close()
+    await vps_bridge.start()  # pre-lance la session Claude VPS (ne leve jamais)
+    try:
+        yield
+    finally:
+        await vps_bridge.close()
 
 
 app = FastAPI(title="Omega", lifespan=lifespan)
@@ -97,7 +98,7 @@ async def _http_exception_as_json(_request: Request, exc: StarletteHTTPException
 
 
 # --- Securite locale -------------------------------------------------------------------
-# Hermes execute de VRAIES actions via le compte Telegram : n'importe quelle page web ouverte
+# Claude Code execute de VRAIES actions sur le VPS : n'importe quelle page web ouverte
 # dans le meme navigateur pourrait sinon faire fetch("http://127.0.0.1:8000/chat", ...).
 
 
@@ -206,34 +207,43 @@ async def tts_endpoint(payload: TTSRequest) -> StreamingResponse:
     )
 
 
-# --- Chat (pont Telegram -> Hermes) --------------------------------------------------------
+# --- Chat (pont SSH -> Claude Code sur le VPS) ---------------------------------------------
 
 
-@app.post("/chat", dependencies=[Depends(require_local_client)])
-async def chat_endpoint(payload: ChatRequest) -> JSONResponse:
-    if not telegram_is_configured():
-        return JSONResponse({"error": "Telegram non configuré — complète .env"})
-    if not hermes_target_is_configured():
-        return JSONResponse(
-            {"error": "HERMES_TARGET non configuré — mets le @username du bot Hermes dans .env"}
-        )
-    text = payload.text.strip()
-    if not text:
-        return JSONResponse({"error": "Texte vide"})
+def _ndjson(event: dict) -> bytes:
+    return (json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8")
 
+
+async def _chat_events(text: str) -> AsyncIterator[bytes]:
+    """Flux NDJSON : `sentence`* puis `done`, ou `error` (fin du flux) si echec en cours de route."""
     _state["pending_chat_requests"] += 1
     try:
-        reply = await telegram_client.send_and_wait(text)
-    except (TimeoutError, RuntimeError) as exc:
-        return JSONResponse({"error": str(exc)})
-    except Exception as exc:  # erreurs Telethon/reseau : toujours un JSON propre pour le front
-        logger.exception("Échange Telegram en échec")
-        return JSONResponse({"error": f"{type(exc).__name__}: {exc}"})
+        async with aclosing(vps_bridge.ask_stream(text)) as sentences:
+            async for sentence in sentences:
+                yield _ndjson({"type": "sentence", "text": sentence})
+        _state["last_exchange"] = {"at": time.time()}
+        yield _ndjson({"type": "done", "cost_usd": vps_bridge.status()["last_cost_usd"]})
+    except (TimeoutError, vps_bridge.BridgeError) as exc:
+        yield _ndjson({"type": "error", "error": str(exc)})
+    except Exception as exc:  # erreurs OS/reseau : toujours un evenement propre pour le front
+        logger.exception("Échange avec Claude VPS en échec")
+        yield _ndjson({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
     finally:
         _state["pending_chat_requests"] -= 1
 
-    _state["last_exchange"] = {"user": text, "hermes": reply, "at": time.time()}
-    return JSONResponse({"reply": reply})
+
+@app.post("/chat", dependencies=[Depends(require_local_client)])
+async def chat_endpoint(payload: ChatRequest) -> Response:
+    if not vps_bridge.is_configured():
+        return JSONResponse({"error": "VPS non configuré — renseigne VPS_HOST dans .env"})
+    text = payload.text.strip()
+    if not text:
+        return JSONResponse({"error": "Texte vide"})
+    return StreamingResponse(
+        _chat_events(text),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 # --- Metriques cockpit --------------------------------------------------------------------
@@ -329,10 +339,10 @@ async def status_endpoint() -> JSONResponse:
         {
             "queue": {
                 "pending_chat_requests": _state["pending_chat_requests"],
-                "last_exchange": _state["last_exchange"],
+                "last_exchange_at": (_state["last_exchange"] or {}).get("at"),
             },
-            "telegram_configured": telegram_is_configured(),
-            "hermes_target_configured": hermes_target_is_configured(),
+            "vps_configured": vps_bridge.is_configured(),
+            "vps": vps_bridge.status(),
             "metrics": {
                 "claude_code": claude,
                 "openrouter": openrouter,

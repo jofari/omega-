@@ -117,18 +117,29 @@ body {
   cursor: pointer;
   transition: transform 0.15s ease, box-shadow 0.15s ease;
   box-shadow: 0 0 24px rgba(124, 58, 237, 0.35);
-  /* Push-to-talk tactile : pas de scroll/zoom (qui annulerait le pointer) ni de selection. */
-  touch-action: none;
+  touch-action: manipulation;
   user-select: none;
   -webkit-user-select: none;
   -webkit-touch-callout: none;
 }
 
-.talk-btn:active,
-.talk-btn.recording {
+.talk-btn:active {
   transform: scale(0.96);
+}
+
+.talk-btn.listening {
   box-shadow: 0 0 40px rgba(124, 58, 237, 0.75);
   background: linear-gradient(160deg, #4c1d95, #2a1650);
+  animation: listen-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes listen-pulse {
+  0%, 100% { box-shadow: 0 0 24px rgba(124, 58, 237, 0.5); }
+  50% { box-shadow: 0 0 52px rgba(167, 139, 250, 0.9); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .talk-btn.listening { animation: none; }
 }
 
 .hint {

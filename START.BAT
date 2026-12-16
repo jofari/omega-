@@ -19,7 +19,7 @@ if not exist ".env" (
     echo.
     echo [ATTENTION] Le fichier .env est introuvable dans %CD%
     echo             Copier .env.example en .env puis le completer
-    echo             ^(TELEGRAM_API_ID, TELEGRAM_API_HASH, HERMES_TARGET^).
+    echo             ^(VPS_HOST, VPS_CLAUDE_BIN^).
     echo             Voir README.md, section "Installation (Windows)".
     echo.
     pause
