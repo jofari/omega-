@@ -6,7 +6,10 @@ observes dans les transcripts Claude Code :
   `description`, `model`, `run_in_background` ;
 - resultat immediat : message `user`, bloc `tool_result` de meme `tool_use_id` ; en arriere-plan
   le texte contient « agentId: <id> » (et `tool_use_result.agentId` dans les transcripts) ;
-- fin en arriere-plan : message `user` dont le texte contient `<task-notification>` avec
+- flux stdout REEL (capture du 17/12) : evenements `{"type":"system","subtype":"task_started",
+  "task_id","tool_use_id"}`, puis `task_updated` (`patch.status`) et `task_notification`
+  (`task_id`, `tool_use_id`, `status` completed/failed/stopped, `summary`) ;
+- fin en arriere-plan (transcripts) : message `user` dont le texte contient `<task-notification>` avec
   `<task-id>` (= agentId), `<tool-use-id>`, `<status>` et `<summary>`.
 Tout evenement inattendu est ignore : le parseur ne leve jamais.
 """
@@ -14,13 +17,15 @@ Tout evenement inattendu est ignore : le parseur ne leve jamais.
 import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timezone
 
 logger = logging.getLogger("omega.agents")
 
 AGENT_TOOLS = frozenset({"Agent", "Task"})
 KEEP = 10  # sous-agents gardes par cible
-RUNNING, DONE, FAILED, STOPPED = "running", "completed", "failed", "stopped"
+RUNNING, DONE, FAILED, STOPPED, UNKNOWN = "running", "completed", "failed", "stopped", "unknown"
+STALE_AFTER = 30 * 60  # s : un agent « en cours » sans nouvelle depuis ce delai s'affiche « inconnu »
 _AGENT_ID_RE = re.compile(r"agentId:\s*([\w-]+)")
 _TAG_RE = {t: re.compile(rf"<{t}>\s*(.*?)\s*</{t}>", re.S) for t in ("task-id", "tool-use-id", "status", "summary")}
 _STATUS = {
@@ -90,6 +95,11 @@ class AgentRegistry:
 
     def _observe(self, target: str, event: dict) -> bool:
         etype = event.get("type")
+        parent = event.get("parent_tool_use_id")  # activite du sous-agent : il n'est pas fige
+        if isinstance(parent, str) and parent in self._agents.get(target, {}):
+            self._agents[target][parent]["last_seen"] = time.monotonic()
+        if etype == "system":
+            return self._system(target, event)
         msg = event.get("message")
         if etype not in ("assistant", "user") or not isinstance(msg, dict):
             return False
@@ -111,6 +121,28 @@ class AgentRegistry:
                 changed |= self._notification(target, str(block.get("text") or ""))
         return changed
 
+    def _system(self, target: str, event: dict) -> bool:
+        """Evenements `system` du flux reel : task_started / task_updated / task_notification."""
+        sub = event.get("subtype")
+        task_id, tid = event.get("task_id"), event.get("tool_use_id")
+        if sub == "task_started" and task_id and tid:
+            self._by_task[(target, str(task_id))] = tid
+            return False
+        if sub == "task_notification":
+            status = str(event.get("status") or "")
+        elif sub == "task_updated" and isinstance(event.get("patch"), dict):
+            status = str(event["patch"].get("status") or "")
+        else:
+            return False
+        state = _STATUS.get(status.lower())
+        tid = self._by_task.get((target, str(task_id))) or tid
+        a = self._agents.get(target, {}).get(tid)
+        if a is None or state is None or a["state"] != RUNNING:
+            return False
+        self._finish(a, state)
+        logger.info("Sous-agent terminé (%s) : %s -> %s", target, a["name"], state)
+        return True
+
     def _launch(self, target: str, block: dict) -> bool:
         tid = block.get("id")
         if not isinstance(tid, str) or not tid:
@@ -123,7 +155,7 @@ class AgentRegistry:
         items[tid] = {
             "id": tid, "target": target, "name": name[:120], "model": str(inp.get("model") or ""),
             "background": bool(inp.get("run_in_background")), "state": RUNNING,
-            "started_at": _now().isoformat(), "ended_at": None,
+            "started_at": _now().isoformat(), "ended_at": None, "last_seen": time.monotonic(),
         }
         self._trim(target)
         logger.info("Sous-agent lancé (%s) : %s", target, name[:60])
@@ -176,7 +208,13 @@ class AgentRegistry:
     # -- lecture --
 
     def snapshot(self) -> list[dict]:
-        out = [dict(a) for items in self._agents.values() for a in items.values()]
+        out = []
+        for items in self._agents.values():
+            for a in items.values():
+                d = {k: v for k, v in a.items() if k != "last_seen"}
+                if a["state"] == RUNNING and time.monotonic() - a["last_seen"] > STALE_AFTER:
+                    d["state"] = UNKNOWN  # filet de securite : fin jamais vue
+                out.append(d)
         out.sort(key=lambda a: a["started_at"], reverse=True)
         return out[:KEEP]
 

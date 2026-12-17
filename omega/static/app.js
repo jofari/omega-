@@ -858,7 +858,7 @@ spontaneousLoop();
 
 // --- Sous-agents de Claude (/agents/wait) : nom, etat, duree --------------------------------
 
-const AGENT_LABELS = { running: "en cours", completed: "terminé", failed: "échoué", stopped: "arrêté" };
+const AGENT_LABELS = { running: "en cours", completed: "terminé", failed: "échoué", stopped: "arrêté", unknown: "inconnu" };
 const agentsBox = document.getElementById("agents");
 const agentsList = document.getElementById("agents-list");
 const agentsCount = document.getElementById("agents-count");

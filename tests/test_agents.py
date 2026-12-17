@@ -2,7 +2,7 @@
 
 import asyncio
 
-from omega.agents import AgentRegistry
+from omega.agents import STALE_AFTER, AgentRegistry
 
 
 def launch(tid, desc, bg=True):
@@ -93,6 +93,41 @@ async def main():
     assert ver == r.version
     assert (await r.wait(r.version, 0.05))[1] == r.version
     assert (await r.wait(r.version + 50, 0.05))[1] == r.version
+    # flux stdout REEL de `claude -p --output-format stream-json` (capture du 17/12, ids raccourcis)
+    real = [
+        {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_R1", "name": "Agent",
+            "input": {"description": "Reply ok", "prompt": "reply just ok", "model": "haiku", "run_in_background": True}}]}},
+        {"type": "system", "subtype": "task_started", "task_id": "a598e06c", "tool_use_id": "toolu_R1",
+         "description": "Reply ok", "is_backgrounded": True, "task_type": "local_agent"},
+        launched("toolu_R1", "a598e06c"),
+        {"type": "assistant", "parent_tool_use_id": "toolu_R1", "agent_id": "a598e06c",
+         "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}},
+        {"type": "system", "subtype": "task_updated", "task_id": "a598e06c", "patch": {"status": "completed", "end_time": 1}},
+        {"type": "system", "subtype": "task_notification", "task_id": "a598e06c", "tool_use_id": "toolu_R1",
+         "status": "completed", "summary": "ok", "output_file": "x"},
+    ]
+    rr = AgentRegistry()
+    for ev in real[:3]:
+        rr.observe("PC", ev)
+    assert states(rr) == {"Reply ok": "running"}
+    v = rr.version
+    for ev in real[3:]:
+        rr.observe("PC", ev)
+    assert states(rr) == {"Reply ok": "completed"} and rr.version == v + 1  # une seule transition
+    assert rr.snapshot()[0]["ended_at"] and "last_seen" not in rr.snapshot()[0]
+    # notification seule (sans task_started) : retrouve par tool_use_id
+    r3 = AgentRegistry()
+    r3.observe("PC", launch("toolu_R2", "Seul"))
+    r3.observe("PC", dict(real[5], task_id="zzz", tool_use_id="toolu_R2", status="failed"))
+    assert states(r3) == {"Seul": "failed"}
+
+    # filet de securite : « en cours » depuis plus de 30 min sans nouvelle -> « inconnu »
+    r4 = AgentRegistry()
+    r4.observe("PC", launch("toolu_old", "Vieux"))
+    r4._agents["PC"]["toolu_old"]["last_seen"] -= STALE_AFTER + 1
+    assert states(r4) == {"Vieux": "unknown"}
+    r4.observe("PC", {"type": "assistant", "parent_tool_use_id": "toolu_old", "message": {"content": []}})
+    assert states(r4) == {"Vieux": "running"}  # de l'activite le remet en cours
     print("test_agents OK")
 
 
