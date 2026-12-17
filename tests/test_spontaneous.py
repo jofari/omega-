@@ -88,6 +88,24 @@ async def main():
         items, seq = await w
         assert [i["text"] for i in items] == ["Autre."] and seq == bridge.SPONTANEOUS.seq
 
+        # 3b. heartbeat : tant que skip > 0, chaque evenement spontane remet le delai a zero
+        feed(r, START, delta("Spontane long. "))
+        await asyncio.sleep(0.05)
+        old_timeout = bridge.CLAUDE_REPLY_TIMEOUT
+        bridge.CLAUDE_REPLY_TIMEOUT = 0.3
+        try:
+            task = asyncio.create_task(collect(b, p))
+            await asyncio.sleep(0.05)
+            assert p.skip == 1
+            for _ in range(4):                      # 0,8 s au total > delai de 0,3 s
+                await asyncio.sleep(0.2)
+                feed(r, delta("x. "))
+            feed(r, result())
+            feed(r, START, delta("Reponse tardive."), result())
+            assert await task == ["Reponse tardive."]
+        finally:
+            bridge.CLAUDE_REPLY_TIMEOUT = old_timeout
+
         # 4. EOF pendant un tour -> erreur propre (le faux process n'a pas de wait)
         async def dead(*a, **k):
             return bridge.BridgeError("mort")

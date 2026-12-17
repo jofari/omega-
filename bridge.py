@@ -423,6 +423,10 @@ class ClaudeBridge:
         le meme des deux cotes."""
         to_turn = p.turn_q is not None and p.skip == 0
         etype = event.get("type")
+        if p.turn_q is not None and not to_turn:
+            # Tour de Jonas en attente derriere un tour spontane : heartbeat pour que _next
+            # remette a zero le delai d'inactivite (ignore par _turn, aucun effet sur le texte).
+            p.turn_q.put_nowait(("hb",))
 
         if etype == "stream_event":
             if event.get("parent_tool_use_id"):  # texte d'un sous-agent : pas pour la voix
@@ -511,6 +515,8 @@ class ClaudeBridge:
                     raise await self._death(p, not emitted)
                 if kind == "error":
                     raise item[1]
+                if kind == "hb":
+                    continue
                 if kind == "sentences":
                     for sentence in item[1]:
                         emitted = True

@@ -177,7 +177,7 @@ async function fetchTts(text, signal) {
   });
   if (!res.ok) {
     const data = await readJson(res);
-    throw new Error(data.error || `TTS HTTP ${res.status}`);
+    throw new Error(data.error || (data.detail ? (typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail)) : `TTS HTTP ${res.status}`));
   }
   return res.blob();
 }
@@ -776,18 +776,30 @@ async function receiveSpontaneous(texts) {
     await new Promise((r) => setTimeout(r, 300));
   }
   let ex = null;
+  let fresh = false;
   if (exchange && !exchange.cancelled) {
     if (exchange !== spontaneousEx || !exchange.finished) ex = exchange; // on met en file
   }
   if (!ex) {
     ex = createExchange();
-    ex.streamDone = true; // pas de flux : la lecture s'arrete quand la file est vide
+    ex.streamDone = false; // maintenu ouvert tant que les phrases ne sont pas toutes en file
     spontaneousEx = ex;
     exchange = ex;
+    fresh = true;
     lastUserEl.classList.remove("action");
     lastUserEl.textContent = "Message de Claude";
     lastReplyEl.textContent = "";
     setState("thinking");
+  } else if (ex === spontaneousEx) {
+    ex.streamDone = false; // on rouvre le temps d'ajouter les phrases
+  }
+  // On remplit la file AVANT de (re)declarer le flux termine : playLoop ne rend pas la main trop tot.
+  for (const text of texts) enqueueSentence(ex, text);
+  if (ex === spontaneousEx) {
+    ex.streamDone = true;
+    if (ex.wake) ex.wake();
+  }
+  if (fresh) {
     playLoop(ex).then(() => {
       ex.finished = true;
       if (ex.cancelled || exchange !== ex) return;
@@ -800,7 +812,28 @@ async function receiveSpontaneous(texts) {
       setState("idle");
     });
   }
-  for (const text of texts) enqueueSentence(ex, text);
+}
+
+// File des textes spontanes recus : le long-poll n'attend jamais la lecture, un consommateur
+// separe les lit dans l'ordre d'arrivee, quand aucune reponse a Jonas n'est en cours.
+const spontaneousQueue = [];
+let spontaneousDraining = false;
+
+async function drainSpontaneous() {
+  if (spontaneousDraining) return;
+  spontaneousDraining = true;
+  try {
+    while (spontaneousQueue.length) {
+      const texts = spontaneousQueue.shift();
+      try {
+        await receiveSpontaneous(texts);
+      } catch (err) {
+        console.error(err);
+      }
+    }
+  } finally {
+    spontaneousDraining = false;
+  }
 }
 
 async function spontaneousLoop() {
@@ -812,7 +845,10 @@ async function spontaneousLoop() {
       const data = await res.json();
       seq = data.seq;
       const texts = (data.sentences || []).map((s) => String(s.text || "").trim()).filter(Boolean);
-      if (texts.length) await receiveSpontaneous(texts);
+      if (texts.length) {
+        spontaneousQueue.push(texts);
+        drainSpontaneous(); // sans await : le long-poll repart tout de suite
+      }
     } catch (err) {
       await new Promise((r) => setTimeout(r, 2000)); // serveur coupe : on retente
     }
