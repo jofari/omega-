@@ -12,12 +12,15 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-BASE_DIR = Path(__file__).resolve().parent
-STATIC_DIR = BASE_DIR / "static"
-TMP_DIR = BASE_DIR / "tmp"
+ROOT = Path(__file__).resolve().parent.parent
+PKG = Path(__file__).resolve().parent
+STATIC_DIR = PKG / "static"
+TMP_DIR = ROOT / "tmp"
 TMP_DIR.mkdir(exist_ok=True)
+DATA_DIR = ROOT / "data"
+DATA_DIR.mkdir(exist_ok=True)
 
-load_dotenv(BASE_DIR / ".env")
+load_dotenv(ROOT / ".env")
 
 
 def force_utf8_console() -> None:
@@ -57,10 +60,10 @@ PC_WORKDIR = _env("PC_WORKDIR", str(Path.home()))
 # Vide = on ne passe pas --permission-mode : les reglages ~/.claude du PC s'appliquent.
 PC_PERMISSION_MODE = _env("PC_PERMISSION_MODE")
 
-# --- Mode Controle : raccourcis locaux + Claude Code PC « chef d'orchestre » ---  # MODIFIÉ
-CONTROL_PROMPT_FILE = BASE_DIR / "control_prompt.md"  # MODIFIÉ
-# Vide = meme mode que la cible PC.  # MODIFIÉ
-CONTROL_PERMISSION_MODE = _env("CONTROL_PERMISSION_MODE") or PC_PERMISSION_MODE  # MODIFIÉ
+# --- Mode Controle : raccourcis locaux + Claude Code PC « chef d'orchestre » ---
+CONTROL_PROMPT_FILE = PKG / "data" / "control_prompt.md"
+# Vide = meme mode que la cible PC.
+CONTROL_PERMISSION_MODE = _env("CONTROL_PERMISSION_MODE") or PC_PERMISSION_MODE
 
 VPS_HOST = _env("VPS_HOST")  # alias ~/.ssh/config ou IP ; vide = cible VPS desactivee
 # Chemin absolu obligatoire : ~/.local/bin n'est pas dans le PATH d'un SSH non interactif.

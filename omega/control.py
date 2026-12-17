@@ -20,7 +20,7 @@ import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
-COMMANDS_FILE: Path = Path(__file__).resolve().parent / "commands.json"
+COMMANDS_FILE: Path = Path(__file__).resolve().parent / "data" / "commands.json"
 
 MATCH_THRESHOLD = 0.85
 AMBIGUITY_MARGIN = 0.05

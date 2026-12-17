@@ -3,15 +3,19 @@
 *.session
 *.session-journal
 
+# Donnees generees a l'usage (sessions Claude...) : ancre a la racine,
+# omega/data/ (commands.json, control_prompt.md) reste versionne
+/data/
+
 # Fichiers temporaires (audio STT/TTS)
-tmp/
+/tmp/
 
 # Python
 __pycache__/
 *.py[cod]
 .venv/
 
-# Sessions Claude PC / VPS (id de conversation)
-pc_session.json
-vps_session.json
-control_session.json
+# Anciens emplacements des sessions Claude (avant migration vers data/)
+/pc_session.json
+/vps_session.json
+/control_session.json

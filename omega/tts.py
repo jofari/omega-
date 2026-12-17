@@ -5,7 +5,7 @@ from pathlib import Path
 
 import edge_tts
 
-from config import TTS_VOICE
+from .config import TTS_VOICE
 
 
 async def stream(text: str) -> AsyncIterator[bytes]:

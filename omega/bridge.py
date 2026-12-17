@@ -25,11 +25,12 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from config import (
-    BASE_DIR,
+from .config import (
+    DATA_DIR,
+    ROOT,
     CLAUDE_REPLY_TIMEOUT,
-    CONTROL_PERMISSION_MODE,  # MODIFIÉ
-    CONTROL_PROMPT_FILE,  # MODIFIÉ
+    CONTROL_PERMISSION_MODE,
+    CONTROL_PROMPT_FILE,
     PC_CLAUDE_BIN,
     PC_PERMISSION_MODE,
     PC_WORKDIR,
@@ -131,40 +132,40 @@ def _checked_session(session_id: str | None) -> str | None:
     return session_id
 
 
-def _local_argv(session_id: str | None, system_prompt: str, permission_mode: str) -> list[str]:  # MODIFIÉ
+def _local_argv(session_id: str | None, system_prompt: str, permission_mode: str) -> list[str]:
     """Pas de shell : chaque argument part tel quel (accents compris) via CreateProcess."""
     argv = [PC_CLAUDE_BIN or "claude", *STREAM_FLAGS]
     if session_id := _checked_session(session_id):
         argv += ["--resume", session_id]
-    if system_prompt:  # MODIFIÉ
-        argv += ["--append-system-prompt", system_prompt]  # MODIFIÉ
-    if permission_mode:  # MODIFIÉ
-        argv += ["--permission-mode", permission_mode]  # MODIFIÉ
+    if system_prompt:
+        argv += ["--append-system-prompt", system_prompt]
+    if permission_mode:
+        argv += ["--permission-mode", permission_mode]
     return argv
 
 
-def _pc_argv(session_id: str | None) -> list[str]:  # MODIFIÉ
-    return _local_argv(session_id, VOICE_PROMPT, PC_PERMISSION_MODE)  # MODIFIÉ
+def _pc_argv(session_id: str | None) -> list[str]:
+    return _local_argv(session_id, VOICE_PROMPT, PC_PERMISSION_MODE)
 
 
-def _control_prompt() -> str:  # MODIFIÉ
-    """Consigne vocale + consigne chef d'orchestre, relue a chaque lancement (editable a chaud)."""  # MODIFIÉ
-    try:  # MODIFIÉ
-        orchestrator = CONTROL_PROMPT_FILE.read_text(encoding="utf-8").strip()  # MODIFIÉ
-    except OSError as exc:  # MODIFIÉ
-        logger.warning("Lecture de %s impossible : %s", CONTROL_PROMPT_FILE.name, exc)  # MODIFIÉ
-        orchestrator = ""  # MODIFIÉ
-    return "\n\n".join(p for p in (VOICE_PROMPT, orchestrator) if p)  # MODIFIÉ
+def _control_prompt() -> str:
+    """Consigne vocale + consigne chef d'orchestre, relue a chaque lancement (editable a chaud)."""
+    try:
+        orchestrator = CONTROL_PROMPT_FILE.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        logger.warning("Lecture de %s impossible : %s", CONTROL_PROMPT_FILE.name, exc)
+        orchestrator = ""
+    return "\n\n".join(p for p in (VOICE_PROMPT, orchestrator) if p)
 
 
-def _control_argv(session_id: str | None) -> list[str]:  # MODIFIÉ
-    return _local_argv(session_id, _control_prompt(), CONTROL_PERMISSION_MODE)  # MODIFIÉ
+def _control_argv(session_id: str | None) -> list[str]:
+    return _local_argv(session_id, _control_prompt(), CONTROL_PERMISSION_MODE)
 
 
 def _vps_argv(session_id: str | None) -> list[str]:
-    # Claude tourne en root sur le VPS : sans IS_SANDBOX=1, Claude Code refuse bypassPermissions.  # MODIFIÉ
-    sandbox = ["IS_SANDBOX=1"] if VPS_PERMISSION_MODE == "bypassPermissions" else []  # MODIFIÉ
-    parts = ["cd", shlex.quote(VPS_WORKDIR), "&&", *sandbox, shlex.quote(VPS_CLAUDE_BIN), *STREAM_FLAGS]  # MODIFIÉ
+    # Claude tourne en root sur le VPS : sans IS_SANDBOX=1, Claude Code refuse bypassPermissions.
+    sandbox = ["IS_SANDBOX=1"] if VPS_PERMISSION_MODE == "bypassPermissions" else []
+    parts = ["cd", shlex.quote(VPS_WORKDIR), "&&", *sandbox, shlex.quote(VPS_CLAUDE_BIN), *STREAM_FLAGS]
     if session_id := _checked_session(session_id):
         parts += ["--resume", shlex.quote(session_id)]
     if VOICE_PROMPT:
@@ -577,30 +578,45 @@ class ClaudeBridge:
             raise BridgeError(f"Impossible de démarrer une session Claude ({self.label})")
 
 
+
+def _migrate_legacy_sessions() -> None:
+    """Deplace les anciens fichiers de session (racine) vers DATA_DIR, sans ecraser l'existant."""
+    for name in ("pc_session.json", "vps_session.json", "control_session.json"):
+        old, new = ROOT / name, DATA_DIR / name
+        if old.exists() and not new.exists():
+            try:
+                old.replace(new)
+                logger.info("Session migree : %s -> %s", old, new)
+            except OSError as exc:
+                logger.warning("Migration de %s impossible : %s", old, exc)
+
+
+_migrate_legacy_sessions()
+
 BRIDGES: dict[str, ClaudeBridge] = {
     "pc": ClaudeBridge(
         label="PC",
         configured=PC_CLAUDE_BIN is not None,
         not_configured_msg="Claude Code introuvable sur ce PC (PC_CLAUDE_BIN dans .env)",
         argv=_pc_argv,
-        session_file=BASE_DIR / "pc_session.json",
+        session_file=DATA_DIR / "pc_session.json",
         cwd=PC_WORKDIR,
         env=_pc_env,
     ),
-    "control": ClaudeBridge(  # MODIFIÉ
-        label="Contrôle",  # MODIFIÉ
-        configured=PC_CLAUDE_BIN is not None,  # MODIFIÉ
-        not_configured_msg="Claude Code introuvable sur ce PC (PC_CLAUDE_BIN dans .env)",  # MODIFIÉ
-        argv=_control_argv,  # MODIFIÉ
-        session_file=BASE_DIR / "control_session.json",  # MODIFIÉ
-        cwd=PC_WORKDIR,  # MODIFIÉ
-        env=_pc_env,  # MODIFIÉ
-    ),  # MODIFIÉ
+    "control": ClaudeBridge(
+        label="Contrôle",
+        configured=PC_CLAUDE_BIN is not None,
+        not_configured_msg="Claude Code introuvable sur ce PC (PC_CLAUDE_BIN dans .env)",
+        argv=_control_argv,
+        session_file=DATA_DIR / "control_session.json",
+        cwd=PC_WORKDIR,
+        env=_pc_env,
+    ),
     "vps": ClaudeBridge(
         label="VPS",
         configured=bool(VPS_HOST),
         not_configured_msg="VPS non configuré — renseigne VPS_HOST dans .env",
         argv=_vps_argv,
-        session_file=BASE_DIR / "vps_session.json",
+        session_file=DATA_DIR / "vps_session.json",
     ),
 }

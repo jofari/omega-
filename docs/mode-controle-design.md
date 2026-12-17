@@ -27,13 +27,13 @@ instantanément sans Claude ; tout le reste part à un Claude Code PC briefé en
 ## Pièces
 | Fichier | Rôle |
 |---|---|
-| `commands.json` | Liste éditable phrase(s) → action. Rechargée à chaud (mtime). |
-| `control.py` | `match(text) -> Match | None`, `async execute(match) -> str` (phrase à dire). |
-| `control_prompt.md` | Consigne « chef d'orchestre » ajoutée au prompt système du Claude Contrôle. |
-| `config.py` | `COMMANDS_FILE`, `CONTROL_PROMPT_FILE`, `CONTROL_PERMISSION_MODE`. |
-| `bridge.py` | 3e bridge `control` (Claude Code PC, session `control_session.json`). |
-| `app.py` | `target=control` : raccourci si match, sinon flux Claude Contrôle. Événement NDJSON `action`. |
-| `static/*` | 3e bouton « Contrôle », affichage de l'action reconnue. |
+| `omega/data/commands.json` | Liste éditable phrase(s) → action. Rechargée à chaud (mtime). |
+| `omega/control.py` | `match(text) -> Match | None`, `async execute(match) -> str` (phrase à dire). |
+| `omega/data/control_prompt.md` | Consigne « chef d'orchestre » ajoutée au prompt système du Claude Contrôle. |
+| `omega/config.py` | `COMMANDS_FILE`, `CONTROL_PROMPT_FILE`, `CONTROL_PERMISSION_MODE`. |
+| `omega/bridge.py` | 3e bridge `control` (Claude Code PC, session `data/control_session.json`). |
+| `omega/app.py` | `target=control` : raccourci si match, sinon flux Claude Contrôle. Événement NDJSON `action`. |
+| `omega/static/*` | 3e bouton « Contrôle », affichage de l'action reconnue. |
 
 ## Décisions prises par Claude (Jonas n'a pas tranché)
 - Musique : touches média Windows (marche avec n'importe quel lecteur : YouTube, Spotify web…) ;

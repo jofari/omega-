@@ -1,14 +1,12 @@
-"""Routage de stdout (faux flux) : tours spontanes vs tour de Jonas. Lancer : python tests/test_spontaneous.py"""
+"""Routage de stdout (faux flux) : tours spontanes vs tour de Jonas. Lancer : python -m tests.test_spontaneous"""
 
 import asyncio
 import json
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-import bridge  # noqa: E402
+from omega import bridge
 
 SID = "12345678-1234-1234-1234-123456789abc"
 

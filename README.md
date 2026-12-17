@@ -8,7 +8,7 @@ conservé à l'écran une fois la lecture finie.
 
 - **Windows** : double-clic sur `START.BAT` (active `.venv`, ouvre une fenêtre Edge dédiée,
   démarre le serveur). Il exige un `.env` (copie de `.env.example`).
-- **Une seule commande manuelle** : `python -m uvicorn app:app --host 127.0.0.1 --port 8000`
+- **Une seule commande manuelle** : `python -m uvicorn omega.app:app --host 127.0.0.1 --port 8000`
   puis ouvrir `http://127.0.0.1:8000` dans Chrome ou Edge.
 - Installation : `py -3.12 -m venv .venv`, puis `pip install -r requirements.txt`
   (`requirements.lock` = gel complet des versions).
@@ -19,9 +19,9 @@ conservé à l'écran une fois la lecture finie.
 |---|---|---|
 | **PC** | Claude Code lancé sur ce PC (`claude -p --resume`) | `claude` dans le PATH ou `PC_CLAUDE_BIN` |
 | **VPS** | Claude Code sur le VPS via SSH (clé sans mot de passe) | `VPS_HOST` renseigné |
-| **Contrôle** | Ordres locaux instantanés (`commands.json` : musique, volume, ouvrir un dossier...), sinon Claude Code PC briefé par `control_prompt.md` ; « annule » inverse la dernière action média | Claude PC disponible |
+| **Contrôle** | Ordres locaux instantanés (`omega/data/commands.json` : musique, volume, ouvrir un dossier...), sinon Claude Code PC briefé par `omega/data/control_prompt.md` ; « annule » inverse la dernière action média | Claude PC disponible |
 
-Chaque cible garde sa propre conversation (`pc_session.json`, `vps_session.json`, ...) ;
+Chaque cible garde sa propre conversation (`data/pc_session.json`, `data/vps_session.json`, ...) ;
 supprimer le fichier repart de zéro. Une cible non configurée est grisée.
 
 ## Commandes vocales et raccourcis
@@ -67,12 +67,18 @@ omega/
   hotkey.py           raccourci global Ctrl+Alt+V (Windows)
   stt.py / tts.py     faster-whisper / edge-tts
   config.py           chemins et variables d'environnement
-  commands.json       commandes locales du mode Contrôle (modifiable à chaud)
-  control_prompt.md   consigne du Claude « chef d'orchestre »
+  data/               commands.json (commandes locales du mode Contrôle, modifiable à chaud),
+                      control_prompt.md (consigne du Claude « chef d'orchestre »)
   static/             index.html, style.css, app.js (interface)
-  tests/              test_control.py, test_spontaneous.py
-  docs/               README.md (index), mode-controle-design.md, archive/ (périmé)
-  START.BAT           lanceur Windows
-  requirements.txt    dépendances directes ; requirements.lock = gel complet
+tests/                test_control.py, test_spontaneous.py
+docs/                 README.md (index), mode-controle-design.md, archive/ (périmé)
+data/                 généré à l'usage, ignoré par git (pc_session.json, vps_session.json, ...)
+tmp/                  audio temporaire, ignoré par git
+START.BAT             lanceur Windows
+requirements.txt      dépendances directes ; requirements.lock = gel complet
   .env.example        modèle de configuration
 ```
+
+## Tests
+
+Depuis la racine, sans pytest : `.venv\Scripts\python.exe -m tests.test_control` et `.venv\Scripts\python.exe -m tests.test_spontaneous` (avec pytest : `pytest`, configuré par `pytest.ini`).

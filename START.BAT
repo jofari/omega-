@@ -60,7 +60,7 @@ start "" /b powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep -Sec
 rem Lancer le serveur (Ctrl+C pour l'arreter).
 echo [INFO] Demarrage d'Omega sur http://127.0.0.1:8000 ^(Ctrl+C pour arreter^)...
 echo.
-python -m uvicorn app:app --host 127.0.0.1 --port 8000
+python -m uvicorn omega.app:app --host 127.0.0.1 --port 8000
 
 echo.
 echo [INFO] Omega s'est arrete ^(code %ERRORLEVEL%^).

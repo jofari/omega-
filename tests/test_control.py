@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import control
+from omega import control
 
 
 def _cmd(cid, phrases, action, label=None):

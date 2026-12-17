@@ -25,8 +25,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from bridge import BRIDGES, SPONTANEOUS, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
-from config import (
+from .bridge import BRIDGES, SPONTANEOUS, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
+from .config import (
     OMEGA_TOKEN,
     PC_CLAUDE_BIN,
     PLAN_CACHE_TTL,
@@ -37,10 +37,8 @@ from config import (
     VPS_HOST,
     force_utf8_console,
 )
-import control  # MODIFIÉ
-from hotkey import HOTKEY
-import stt
-import tts
+from . import control, stt, tts
+from .hotkey import HOTKEY
 
 force_utf8_console()  # console Windows cp1252 : accents dans les logs/exceptions sans crash
 
@@ -52,7 +50,7 @@ logger.setLevel(logging.INFO)  # nos logs (warm-up Whisper, echecs) en INFO, san
 
 class ChatRequest(BaseModel):
     text: str
-    target: str = Field(default="pc", pattern="^(pc|vps|control)$")  # MODIFIÉ
+    target: str = Field(default="pc", pattern="^(pc|vps|control)$")
 
 
 class TTSRequest(BaseModel):
@@ -257,33 +255,33 @@ async def _chat_events(bridge: ClaudeBridge, text: str) -> AsyncIterator[bytes]:
         yield _ndjson({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
 
 
-async def _control_events(m: control.Match) -> AsyncIterator[bytes]:  # MODIFIÉ
-    """Raccourci local reconnu : `action` puis la phrase a dire et `done`, ou `error`."""  # MODIFIÉ
-    try:  # MODIFIÉ
-        say = await control.execute(m)  # MODIFIÉ
-    except control.ControlError as exc:  # MODIFIÉ
-        yield _ndjson({"type": "error", "error": str(exc)})  # MODIFIÉ
-        return  # MODIFIÉ
-    yield _ndjson({"type": "action", "label": m.label, "heard": m.heard})  # MODIFIÉ
-    if say:  # MODIFIÉ
-        yield _ndjson({"type": "sentence", "text": say})  # MODIFIÉ
-    yield _ndjson({"type": "done"})  # MODIFIÉ
+async def _control_events(m: control.Match) -> AsyncIterator[bytes]:
+    """Raccourci local reconnu : `action` puis la phrase a dire et `done`, ou `error`."""
+    try:
+        say = await control.execute(m)
+    except control.ControlError as exc:
+        yield _ndjson({"type": "error", "error": str(exc)})
+        return
+    yield _ndjson({"type": "action", "label": m.label, "heard": m.heard})
+    if say:
+        yield _ndjson({"type": "sentence", "text": say})
+    yield _ndjson({"type": "done"})
 
 
 @app.post("/chat", dependencies=[Depends(require_local_client)])
 async def chat_endpoint(payload: ChatRequest) -> Response:
-    text = payload.text.strip()  # MODIFIÉ
+    text = payload.text.strip()
     if not text:
         return JSONResponse({"error": "Texte vide"})
-    if payload.target == "control" and (m := control.match(text)) is not None:  # MODIFIÉ
-        events = _control_events(m)  # MODIFIÉ
-    else:  # MODIFIÉ
-        bridge = BRIDGES[payload.target]  # MODIFIÉ
-        if not bridge.configured:  # MODIFIÉ
-            return JSONResponse({"error": bridge.not_configured_msg})  # MODIFIÉ
-        events = _chat_events(bridge, text)  # MODIFIÉ
+    if payload.target == "control" and (m := control.match(text)) is not None:
+        events = _control_events(m)
+    else:
+        bridge = BRIDGES[payload.target]
+        if not bridge.configured:
+            return JSONResponse({"error": bridge.not_configured_msg})
+        events = _chat_events(bridge, text)
     return StreamingResponse(
-        events,  # MODIFIÉ
+        events,
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
@@ -380,7 +378,7 @@ _plans = {
     "pc": _CachedMetric("plan_pc", _pc_plan, PLAN_CACHE_TTL),
     "vps": _CachedMetric("plan_vps", _vps_plan, PLAN_CACHE_TTL),
 }
-_plans["control"] = _plans["pc"]  # MODIFIÉ meme Claude Code, meme abonnement : un seul subprocess
+_plans["control"] = _plans["pc"]  # meme Claude Code, meme abonnement : un seul subprocess
 
 
 @app.get("/status", dependencies=[Depends(require_local_host)])

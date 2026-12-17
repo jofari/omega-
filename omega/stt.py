@@ -34,7 +34,7 @@ except Exception as exc:  # ImportError, mais aussi OSError selon la DLL bloquee
     WhisperModel = None  # type: ignore[assignment]
     _IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
 
-from config import WHISPER_COMPUTE_TYPE, WHISPER_DEVICE, WHISPER_MODEL_SIZE
+from .config import WHISPER_COMPUTE_TYPE, WHISPER_DEVICE, WHISPER_MODEL_SIZE
 
 logger = logging.getLogger("omega.stt")
 
