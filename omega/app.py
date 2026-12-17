@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .agents import AGENTS
 from .bridge import BRIDGES, SPONTANEOUS, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
 from .config import (
     OMEGA_TOKEN,
@@ -196,6 +197,21 @@ async def spontaneous_wait(since: int = -1) -> JSONResponse:
         return JSONResponse({"seq": SPONTANEOUS.seq, "sentences": []})
     sentences, seq = await SPONTANEOUS.wait(since, 25.0)
     return JSONResponse({"seq": seq, "sentences": sentences})
+
+
+# --- Sous-agents de Claude (registre alimente par bridge.py) --------------------------------
+
+
+@app.get("/agents/wait", dependencies=[Depends(require_local_client)])
+async def agents_wait(since: int = -1) -> JSONResponse:
+    """Long-poll : liste des sous-agents des que sa version depasse `since` (ou a 25 s).
+
+    since < 0 = premiere connexion : liste et version actuelles, tout de suite.
+    """
+    if since < 0:
+        return JSONResponse({"version": AGENTS.version, "agents": AGENTS.snapshot()})
+    agents, version = await AGENTS.wait(since, 25.0)
+    return JSONResponse({"version": version, "agents": agents})
 
 
 # --- TTS ---------------------------------------------------------------------------------

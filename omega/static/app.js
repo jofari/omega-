@@ -856,6 +856,74 @@ async function spontaneousLoop() {
 }
 spontaneousLoop();
 
+// --- Sous-agents de Claude (/agents/wait) : nom, etat, duree --------------------------------
+
+const AGENT_LABELS = { running: "en cours", completed: "terminé", failed: "échoué", stopped: "arrêté" };
+const agentsBox = document.getElementById("agents");
+const agentsList = document.getElementById("agents-list");
+const agentsCount = document.getElementById("agents-count");
+let agentsData = [];
+
+function formatDuration(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}` : m ? `${m} min ${String(s % 60).padStart(2, "0")}` : `${s} s`;
+}
+
+function agentDuration(a) {
+  const start = Date.parse(a.started_at);
+  const end = a.ended_at ? Date.parse(a.ended_at) : Date.now();
+  return Number.isNaN(start) || Number.isNaN(end) ? "" : formatDuration(end - start);
+}
+
+function renderAgents() {
+  if (!agentsBox) return;
+  agentsBox.hidden = agentsData.length === 0;
+  const running = agentsData.filter((a) => a.state === "running").length;
+  agentsCount.textContent = running ? `${running} en cours` : String(agentsData.length);
+  agentsList.replaceChildren(...agentsData.map((a) => {
+    const li = document.createElement("li");
+    li.dataset.state = a.state;
+    const dot = document.createElement("span");
+    dot.className = "ag-dot";
+    const name = document.createElement("span");
+    name.className = "ag-name";
+    name.textContent = a.name || "Sous-agent";
+    name.title = `${a.name || ""} — ${AGENT_LABELS[a.state] || a.state}${a.model ? ` (${a.model})` : ""}`;
+    const time = document.createElement("span");
+    time.className = "ag-time";
+    time.textContent = agentDuration(a);
+    time.dataset.start = a.started_at || "";
+    li.append(dot, name, time);
+    return li;
+  }));
+}
+
+// La duree des agents en cours defile : on ne rafraichit que les textes, une fois par seconde.
+setInterval(() => {
+  if (!agentsData.some((a) => a.state === "running")) return;
+  const times = agentsList.querySelectorAll("li[data-state=running] .ag-time");
+  const running = agentsData.filter((a) => a.state === "running");
+  times.forEach((el, i) => { if (running[i]) el.textContent = agentDuration(running[i]); });
+}, 1000);
+
+async function agentsLoop() {
+  let version = -1;
+  for (;;) {
+    try {
+      const res = await apiFetch(`/agents/wait?since=${version}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      version = data.version;
+      agentsData = Array.isArray(data.agents) ? data.agents.slice(0, 10) : [];
+      renderAgents();
+    } catch (err) {
+      await new Promise((r) => setTimeout(r, 2000)); // serveur coupe : on retente
+    }
+  }
+}
+agentsLoop();
+
 // --- Etat des cibles et abonnement ------------------------------------------------------------
 
 async function refreshStatus() {

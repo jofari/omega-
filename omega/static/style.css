@@ -16,7 +16,7 @@
 * { box-sizing: border-box; }
 
 /* Toute l'interface autour de la sphere reduite d'un quart. */
-.toolbar, .clock, .panel, .exchange { zoom: 0.75; }
+.toolbar, .clock, .panel, .exchange, .agents { zoom: 0.75; }
 
 html, body { height: 100%; }
 
@@ -200,6 +200,53 @@ kbd {
   border-radius: 4px;
   font: inherit;
 }
+
+/* --- Sous-agents (au-dessus de la carte d'etat, repliable) --- */
+
+.agents {
+  position: fixed;
+  left: var(--edge);
+  bottom: calc(var(--edge) + 112px);
+  width: 240px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--glass);
+  backdrop-filter: blur(10px);
+  font: 11px var(--mono);
+  color: var(--dim);
+}
+
+.agents[hidden] { display: none; }
+
+.agents summary {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 14px;
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  cursor: pointer;
+  list-style: none;
+}
+
+.agents summary::-webkit-details-marker { display: none; }
+.agents[open] summary { border-bottom: 1px solid var(--line); }
+.agents-count { color: var(--accent-light); font-weight: 700; }
+
+.agents ul { margin: 0; padding: 6px 14px 8px; list-style: none; max-height: 30vh; overflow-y: auto; }
+
+.agents li { display: flex; align-items: center; gap: 8px; padding: 3px 0; color: var(--text); }
+.agents .ag-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agents .ag-time { color: var(--dim); font-variant-numeric: tabular-nums; }
+.agents .ag-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; background: var(--dim); }
+.agents li[data-state="running"] .ag-dot { background: var(--busy); animation: ag-pulse 1.4s ease-in-out infinite; }
+.agents li[data-state="completed"] .ag-dot { background: var(--ok); }
+.agents li[data-state="failed"] .ag-dot { background: var(--danger); }
+.agents li[data-state="stopped"] .ag-dot { background: var(--dim); }
+
+@keyframes ag-pulse { 50% { opacity: 0.35; } }
+
+@media (prefers-reduced-motion: reduce) { .agents .ag-dot { animation: none !important; } }
 
 /* --- Echange (bas droite) --- */
 

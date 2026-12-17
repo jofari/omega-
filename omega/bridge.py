@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .agents import AGENTS
 from .config import (
     DATA_DIR,
     ROOT,
@@ -397,6 +398,7 @@ class ClaudeBridge:
                     return
                 if not line:
                     p.eof = True
+                    AGENTS.reset(self.label)
                     self._post(p, ("eof",))
                     return
                 try:
@@ -405,6 +407,7 @@ class ClaudeBridge:
                     logger.debug("Ligne stdout non-JSON ignorée : %r", line[:100])
                     continue
                 if isinstance(event, dict):
+                    AGENTS.observe(self.label, event)  # registre des sous-agents (lecture seule)
                     self._route(p, event)
         except asyncio.CancelledError:
             raise

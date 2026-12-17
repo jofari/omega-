@@ -61,8 +61,9 @@ root à la voix : à éviter.
 
 ```
 omega/
-  app.py              FastAPI : /stt /tts /chat /status /hotkey/wait /spontaneous/wait, garde anti-CSRF
+  app.py              FastAPI : /stt /tts /chat /status /hotkey/wait /spontaneous/wait /agents/wait, garde anti-CSRF
   bridge.py           sessions Claude Code persistantes (PC, VPS via SSH, Contrôle), messages spontanés
+  agents.py           registre des sous-agents de Claude (nom, état, durée), affiché dans le panneau « Sous-agents »
   control.py          mode Contrôle : correspondance floue des phrases, actions, « annule »
   hotkey.py           raccourci global Ctrl+Alt+V (Windows)
   stt.py / tts.py     faster-whisper / edge-tts
@@ -70,7 +71,7 @@ omega/
   data/               commands.json (commandes locales du mode Contrôle, modifiable à chaud),
                       control_prompt.md (consigne du Claude « chef d'orchestre »)
   static/             index.html, style.css, app.js (interface)
-tests/                test_control.py, test_spontaneous.py
+tests/                test_control.py, test_spontaneous.py, test_agents.py
 docs/                 README.md (index), mode-controle-design.md, archive/ (périmé)
 data/                 généré à l'usage, ignoré par git (pc_session.json, vps_session.json, ...)
 tmp/                  audio temporaire, ignoré par git
