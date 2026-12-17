@@ -5,6 +5,16 @@ Tu choisis à quel Claude tu parles : **PC** (Claude Code lancé sur ce PC) ou *
 (Claude Code sur le VPS via SSH). Chaque cible garde sa propre conversation. La page
 affiche ton abonnement Claude (Pro, Max...) pour la cible choisie.
 
+## Mode Contrôle (3e cible)
+
+- Les ordres courants (musique, pause, volume, ouvrir un dossier ou une app) s'exécutent
+  instantanément sans Claude. La liste est dans `commands.json`, modifiable à chaud.
+- Une phrase pas assez proche d'une commande (seuil strict) part à Claude Code PC briefé en
+  chef d'orchestre. Sa consigne est dans `control_prompt.md` ; il demande « confirme » avant
+  toute action destructive.
+- « annule » inverse la dernière action média.
+- `CONTROL_PERMISSION_MODE` dans `.env` : vide = même mode que la cible PC.
+
 ## Flux
 
 1. Clic sur le bouton : la voix est transcrite par le navigateur (en ligne) ; Whisper
@@ -112,6 +122,8 @@ bien plus précise que Whisper).
 1. Un clic sur le bouton violet (ou la touche Espace) démarre l'écoute ; l'envoi part
    tout seul quand tu t'arrêtes de parler. Le texte reconnu s'affiche en direct.
    Re-cliquer pendant l'écoute l'arrête (et envoie ce qui a été dit).
+   **Ctrl+Alt+V** fait la même chose depuis n'importe quelle fenêtre (raccourci global,
+   actif tant qu'Omega tourne) ; la dictée s'arrête aussi seule après 3 s de silence.
 2. La réponse de Claude est lue phrase par phrase, dès que la première phrase arrive
    (la suivante est synthétisée pendant la lecture de la précédente). Cliquer pendant
    la lecture la coupe et relance l'écoute.

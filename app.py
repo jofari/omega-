@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from bridge import BRIDGES, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
+from bridge import BRIDGES, SPONTANEOUS, SSH_BIN, SSH_OPTIONS, BridgeError, ClaudeBridge
 from config import (
     OMEGA_TOKEN,
     PC_CLAUDE_BIN,
@@ -37,6 +37,8 @@ from config import (
     VPS_HOST,
     force_utf8_console,
 )
+import control  # MODIFIÉ
+from hotkey import HOTKEY
 import stt
 import tts
 
@@ -50,7 +52,7 @@ logger.setLevel(logging.INFO)  # nos logs (warm-up Whisper, echecs) en INFO, san
 
 class ChatRequest(BaseModel):
     text: str
-    target: str = Field(default="pc", pattern="^(pc|vps)$")
+    target: str = Field(default="pc", pattern="^(pc|vps|control)$")  # MODIFIÉ
 
 
 class TTSRequest(BaseModel):
@@ -73,11 +75,14 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # Warm-up Whisper dans un thread daemon : le serveur repond tout de suite, la 1re requete
     # /stt ne paie pas le chargement du modele, et un arret n'attend pas la fin du chargement.
     threading.Thread(target=stt.warm_up, name="whisper-warmup", daemon=True).start()
+    # Raccourci global Ctrl+Alt+V (thread daemon dedie ; ne leve jamais si la touche est prise).
+    HOTKEY.start(asyncio.get_running_loop())
     # Pre-lance les sessions Claude (ne levent jamais) : le 1er message ne paie pas le demarrage.
     await asyncio.gather(*(b.start() for b in BRIDGES.values()))
     try:
         yield
     finally:
+        HOTKEY.stop()
         await asyncio.gather(*(b.close() for b in BRIDGES.values()))
 
 
@@ -166,6 +171,35 @@ async def stt_endpoint(file: UploadFile) -> JSONResponse:
     return JSONResponse({"text": text})
 
 
+# --- Raccourci global ---------------------------------------------------------------------
+
+
+@app.get("/hotkey/wait", dependencies=[Depends(require_local_client)])
+async def hotkey_wait(since: int = -1) -> JSONResponse:
+    """Long-poll : repond des qu'un appui sur Ctrl+Alt+V est arrive apres `since` (ou a 25 s).
+
+    since < 0 = premiere connexion : on renvoie le compteur actuel sans declencher d'appui.
+    """
+    if since < 0:
+        return JSONResponse({"seq": HOTKEY.seq})
+    return JSONResponse({"seq": await HOTKEY.wait(since, 25.0)})
+
+
+# --- Messages spontanes de Claude (fin d'un sous-agent en arriere-plan...) -----------------
+
+
+@app.get("/spontaneous/wait", dependencies=[Depends(require_local_client)])
+async def spontaneous_wait(since: int = -1) -> JSONResponse:
+    """Long-poll : phrases des tours spontanes de Claude arrivees apres `since` (ou vide a 25 s).
+
+    since < 0 = premiere connexion : on renvoie le compteur actuel sans rejouer l'historique.
+    """
+    if since < 0:
+        return JSONResponse({"seq": SPONTANEOUS.seq, "sentences": []})
+    sentences, seq = await SPONTANEOUS.wait(since, 25.0)
+    return JSONResponse({"seq": seq, "sentences": sentences})
+
+
 # --- TTS ---------------------------------------------------------------------------------
 
 
@@ -223,16 +257,33 @@ async def _chat_events(bridge: ClaudeBridge, text: str) -> AsyncIterator[bytes]:
         yield _ndjson({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
 
 
+async def _control_events(m: control.Match) -> AsyncIterator[bytes]:  # MODIFIÉ
+    """Raccourci local reconnu : `action` puis la phrase a dire et `done`, ou `error`."""  # MODIFIÉ
+    try:  # MODIFIÉ
+        say = await control.execute(m)  # MODIFIÉ
+    except control.ControlError as exc:  # MODIFIÉ
+        yield _ndjson({"type": "error", "error": str(exc)})  # MODIFIÉ
+        return  # MODIFIÉ
+    yield _ndjson({"type": "action", "label": m.label, "heard": m.heard})  # MODIFIÉ
+    if say:  # MODIFIÉ
+        yield _ndjson({"type": "sentence", "text": say})  # MODIFIÉ
+    yield _ndjson({"type": "done"})  # MODIFIÉ
+
+
 @app.post("/chat", dependencies=[Depends(require_local_client)])
 async def chat_endpoint(payload: ChatRequest) -> Response:
-    bridge = BRIDGES[payload.target]
-    if not bridge.configured:
-        return JSONResponse({"error": bridge.not_configured_msg})
-    text = payload.text.strip()
+    text = payload.text.strip()  # MODIFIÉ
     if not text:
         return JSONResponse({"error": "Texte vide"})
+    if payload.target == "control" and (m := control.match(text)) is not None:  # MODIFIÉ
+        events = _control_events(m)  # MODIFIÉ
+    else:  # MODIFIÉ
+        bridge = BRIDGES[payload.target]  # MODIFIÉ
+        if not bridge.configured:  # MODIFIÉ
+            return JSONResponse({"error": bridge.not_configured_msg})  # MODIFIÉ
+        events = _chat_events(bridge, text)  # MODIFIÉ
     return StreamingResponse(
-        _chat_events(bridge, text),
+        events,  # MODIFIÉ
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
     )
@@ -329,6 +380,7 @@ _plans = {
     "pc": _CachedMetric("plan_pc", _pc_plan, PLAN_CACHE_TTL),
     "vps": _CachedMetric("plan_vps", _vps_plan, PLAN_CACHE_TTL),
 }
+_plans["control"] = _plans["pc"]  # MODIFIÉ meme Claude Code, meme abonnement : un seul subprocess
 
 
 @app.get("/status", dependencies=[Depends(require_local_host)])

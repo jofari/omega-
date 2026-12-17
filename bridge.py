@@ -28,6 +28,8 @@ from pathlib import Path
 from config import (
     BASE_DIR,
     CLAUDE_REPLY_TIMEOUT,
+    CONTROL_PERMISSION_MODE,  # MODIFIÉ
+    CONTROL_PROMPT_FILE,  # MODIFIÉ
     PC_CLAUDE_BIN,
     PC_PERMISSION_MODE,
     PC_WORKDIR,
@@ -129,16 +131,34 @@ def _checked_session(session_id: str | None) -> str | None:
     return session_id
 
 
-def _pc_argv(session_id: str | None) -> list[str]:
+def _local_argv(session_id: str | None, system_prompt: str, permission_mode: str) -> list[str]:  # MODIFIÉ
     """Pas de shell : chaque argument part tel quel (accents compris) via CreateProcess."""
     argv = [PC_CLAUDE_BIN or "claude", *STREAM_FLAGS]
     if session_id := _checked_session(session_id):
         argv += ["--resume", session_id]
-    if VOICE_PROMPT:
-        argv += ["--append-system-prompt", VOICE_PROMPT]
-    if PC_PERMISSION_MODE:
-        argv += ["--permission-mode", PC_PERMISSION_MODE]
+    if system_prompt:  # MODIFIÉ
+        argv += ["--append-system-prompt", system_prompt]  # MODIFIÉ
+    if permission_mode:  # MODIFIÉ
+        argv += ["--permission-mode", permission_mode]  # MODIFIÉ
     return argv
+
+
+def _pc_argv(session_id: str | None) -> list[str]:  # MODIFIÉ
+    return _local_argv(session_id, VOICE_PROMPT, PC_PERMISSION_MODE)  # MODIFIÉ
+
+
+def _control_prompt() -> str:  # MODIFIÉ
+    """Consigne vocale + consigne chef d'orchestre, relue a chaque lancement (editable a chaud)."""  # MODIFIÉ
+    try:  # MODIFIÉ
+        orchestrator = CONTROL_PROMPT_FILE.read_text(encoding="utf-8").strip()  # MODIFIÉ
+    except OSError as exc:  # MODIFIÉ
+        logger.warning("Lecture de %s impossible : %s", CONTROL_PROMPT_FILE.name, exc)  # MODIFIÉ
+        orchestrator = ""  # MODIFIÉ
+    return "\n\n".join(p for p in (VOICE_PROMPT, orchestrator) if p)  # MODIFIÉ
+
+
+def _control_argv(session_id: str | None) -> list[str]:  # MODIFIÉ
+    return _local_argv(session_id, _control_prompt(), CONTROL_PERMISSION_MODE)  # MODIFIÉ
 
 
 def _vps_argv(session_id: str | None) -> list[str]:
@@ -163,12 +183,67 @@ def _pc_env() -> dict[str, str]:
 # --- Session persistante d'une cible ---------------------------------------------------------
 
 
+SPONTANEOUS_KEEP = 50  # phrases spontanees gardees en attente d'un client
+
+
+class SpontaneousBuffer:
+    """Phrases des tours spontanes de Claude (hors message de Jonas), numerotees.
+
+    Meme principe que HOTKEY : un compteur croissant `seq` et un long-poll (`wait`). Tout se
+    passe dans la boucle asyncio, donc pas de verrou.
+    """
+
+    def __init__(self) -> None:
+        self.seq = 0
+        self._items: list[tuple[int, str, str]] = []  # (seq, cible, phrase)
+        self._waiters: set[asyncio.Future[None]] = set()
+
+    def push(self, target: str, sentences: list[str]) -> None:
+        for sentence in sentences:
+            self.seq += 1
+            self._items.append((self.seq, target, sentence))
+        del self._items[:-SPONTANEOUS_KEEP]
+        if sentences:
+            for fut in self._waiters:
+                if not fut.done():
+                    fut.set_result(None)
+
+    def since(self, since: int) -> list[dict]:
+        return [{"seq": n, "target": t, "text": x} for n, t, x in self._items if n > since]
+
+    async def wait(self, since: int, timeout: float) -> tuple[list[dict], int]:
+        """(nouvelles phrases, compteur) des que seq > since, ou au bout de `timeout` s."""
+        if since > self.seq:  # serveur redemarre : le client repart du compteur actuel
+            return [], self.seq
+        if self.seq == since:
+            fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._waiters.add(fut)
+            try:
+                await asyncio.wait_for(fut, timeout)
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                self._waiters.discard(fut)
+        return self.since(since), self.seq
+
+
+SPONTANEOUS = SpontaneousBuffer()
+
+
 @dataclass
 class _Proc:
     proc: asyncio.subprocess.Process
     resumed: bool
     stderr: bytearray = field(default_factory=bytearray)
     stderr_task: asyncio.Task | None = None
+    reader_task: asyncio.Task | None = None
+    # Routage de stdout (ecrit uniquement par le lecteur, sauf turn_q/skip a l'ouverture d'un tour)
+    turn_q: asyncio.Queue | None = None  # file du tour de Jonas en cours, sinon None
+    skip: int = 0  # `result` de tours spontanes deja en cours a ignorer avant celui de Jonas
+    active: bool = False  # un tour est en cours cote Claude (evenements vus depuis le dernier result)
+    eof: bool = False
+    buf: str = ""
+    got_delta: bool = False
 
 
 class ClaudeBridge:
@@ -250,6 +325,7 @@ class ClaudeBridge:
             raise BridgeError(f"Lancement de Claude ({self.label}) impossible : {exc}") from exc
         p = _Proc(proc=proc, resumed=session_id is not None)
         p.stderr_task = asyncio.create_task(self._drain_stderr(p))
+        p.reader_task = asyncio.create_task(self._reader(p))
         logger.info(
             "Session Claude %s lancée (%s)",
             self.label,
@@ -266,6 +342,8 @@ class ClaudeBridge:
             await asyncio.wait_for(p.proc.wait(), DEATH_WAIT)
         if p.stderr_task and not p.stderr_task.done():
             p.stderr_task.cancel()
+        if p.reader_task and not p.reader_task.done() and p.reader_task is not asyncio.current_task():
+            p.reader_task.cancel()
 
     async def _kill_current(self) -> None:
         if self._current is not None:
@@ -304,29 +382,100 @@ class ClaudeBridge:
 
     # -- un tour de conversation --
 
-    async def _read_event(self, p: _Proc) -> dict | None:
-        """Prochain evenement JSON de stdout ; None a l'EOF. Delai d'INACTIVITE : chaque ligne
-        recue (delta de texte, appel d'outil...) remet le compteur CLAUDE_REPLY_TIMEOUT a zero."""
-        while True:
-            try:
-                line = await asyncio.wait_for(p.proc.stdout.readline(), CLAUDE_REPLY_TIMEOUT)
-            except asyncio.TimeoutError:
-                await self._kill(p)  # relance avec --resume au tour suivant
-                raise TimeoutError(
-                    f"Claude {self.label} n'a rien envoyé pendant {CLAUDE_REPLY_TIMEOUT:.0f} s"
-                ) from None
-            except ValueError as exc:
-                await self._kill(p)  # flux desynchronise
-                raise BridgeError(f"Ligne de flux Claude illisible : {exc}") from exc
-            if not line:
-                return None
-            try:
-                event = json.loads(line)
-            except ValueError:
-                logger.debug("Ligne stdout non-JSON ignorée : %r", line[:100])
-                continue
-            if isinstance(event, dict):
-                return event
+    async def _reader(self, p: _Proc) -> None:
+        """UNIQUE lecteur de stdout : route chaque evenement vers le tour de Jonas ou, sans tour
+        actif, vers le tampon des messages spontanes. Tourne tant que le process vit."""
+        try:
+            while True:
+                try:
+                    line = await p.proc.stdout.readline()
+                except ValueError as exc:  # ligne trop longue : flux desynchronise
+                    with contextlib.suppress(ProcessLookupError):
+                        p.proc.kill()
+                    self._post(p, ("error", BridgeError(f"Ligne de flux Claude illisible : {exc}")))
+                    return
+                if not line:
+                    p.eof = True
+                    self._post(p, ("eof",))
+                    return
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    logger.debug("Ligne stdout non-JSON ignorée : %r", line[:100])
+                    continue
+                if isinstance(event, dict):
+                    self._route(p, event)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Lecteur stdout de Claude %s en échec", self.label)
+            p.eof = True
+            self._post(p, ("eof",))
+
+    @staticmethod
+    def _post(p: _Proc, item: tuple) -> None:
+        if p.turn_q is not None:
+            p.turn_q.put_nowait(item)
+
+    def _route(self, p: _Proc, event: dict) -> None:
+        """Un evenement : va au tour de Jonas s'il est actif et n'attend plus de result d'un tour
+        spontane deja en cours (`skip`), sinon au tampon spontane. Le decoupage en phrases est
+        le meme des deux cotes."""
+        to_turn = p.turn_q is not None and p.skip == 0
+        etype = event.get("type")
+
+        if etype == "stream_event":
+            if event.get("parent_tool_use_id"):  # texte d'un sous-agent : pas pour la voix
+                return
+            inner = event.get("event") or {}
+            if inner.get("type") == "message_start":
+                p.active = True
+                if p.got_delta:
+                    p.buf += "\n"  # nouveau message assistant dans le meme tour (apres un outil)
+            elif inner.get("type") == "content_block_delta":
+                p.active = True
+                delta = inner.get("delta") or {}
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    p.got_delta = True
+                    p.buf += delta["text"]
+                    sentences, p.buf = _split_sentences(p.buf)
+                    if sentences:
+                        if to_turn:
+                            p.turn_q.put_nowait(("sentences", sentences))
+                        else:
+                            SPONTANEOUS.push(self.label, sentences)
+        elif etype == "assistant":
+            p.active = True
+        elif etype == "result":
+            result_text = str(event.get("result") or "")
+            # Sans streaming (aucun delta), on retombe sur le texte final.
+            tail = _flush(p.buf if p.got_delta else result_text)
+            p.buf, p.got_delta, p.active = "", False, False
+            if to_turn:
+                p.turn_q.put_nowait(("result", event, tail))
+                return
+            if p.skip:
+                p.skip -= 1
+            if event.get("is_error"):
+                logger.warning("Tour spontané Claude %s en échec : %s", self.label, result_text[:ERROR_SNIPPET_LEN])
+                return
+            new_id = event.get("session_id")
+            if isinstance(new_id, str) and SESSION_ID_RE.match(new_id) and new_id != self._session_id:
+                self._save_session_id(new_id)
+            if tail:
+                logger.info("Message spontané Claude %s : %d phrase(s)", self.label, len(tail))
+                SPONTANEOUS.push(self.label, tail)
+
+    async def _next(self, p: _Proc) -> tuple:
+        """Prochain element du tour. Delai d'INACTIVITE : chaque element recu remet le compteur
+        CLAUDE_REPLY_TIMEOUT a zero."""
+        try:
+            return await asyncio.wait_for(p.turn_q.get(), CLAUDE_REPLY_TIMEOUT)
+        except asyncio.TimeoutError:
+            await self._kill(p)  # relance avec --resume au tour suivant
+            raise TimeoutError(
+                f"Claude {self.label} n'a rien envoyé pendant {CLAUDE_REPLY_TIMEOUT:.0f} s"
+            ) from None
 
     async def _death(self, p: _Proc, nothing_emitted: bool) -> Exception:
         """Exception a lever quand le process est mort pendant un tour."""
@@ -343,37 +492,31 @@ class ClaudeBridge:
 
     async def _turn(self, p: _Proc, payload: bytes) -> AsyncIterator[str]:
         emitted = False
+        # Si un tour spontane est deja en cours, son `result` n'est pas le notre : on l'ignore.
+        p.skip = 1 if p.active else 0
+        p.turn_q = asyncio.Queue()
         try:
-            p.proc.stdin.write(payload)
-            await p.proc.stdin.drain()
-        except OSError:
-            raise await self._death(p, True) from None
+            try:
+                p.proc.stdin.write(payload)
+                await p.proc.stdin.drain()
+            except OSError:
+                raise await self._death(p, True) from None
+            if p.eof:  # le lecteur a vu la fin du flux avant l'ouverture du tour
+                raise await self._death(p, True)
 
-        buf = ""
-        got_delta = False
-        while True:
-            event = await self._read_event(p)
-            if event is None:
-                raise await self._death(p, not emitted)
-            etype = event.get("type")
-
-            if etype == "stream_event":
-                if event.get("parent_tool_use_id"):  # texte d'un sous-agent : pas pour la voix
+            while True:
+                item = await self._next(p)
+                kind = item[0]
+                if kind == "eof":
+                    raise await self._death(p, not emitted)
+                if kind == "error":
+                    raise item[1]
+                if kind == "sentences":
+                    for sentence in item[1]:
+                        emitted = True
+                        yield sentence
                     continue
-                inner = event.get("event") or {}
-                if inner.get("type") == "message_start" and got_delta:
-                    buf += "\n"  # nouveau message assistant dans le meme tour (apres un outil)
-                elif inner.get("type") == "content_block_delta":
-                    delta = inner.get("delta") or {}
-                    if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
-                        got_delta = True
-                        buf += delta["text"]
-                        sentences, buf = _split_sentences(buf)
-                        for sentence in sentences:
-                            emitted = True
-                            yield sentence
-
-            elif etype == "result":
+                _, event, tail = item  # result
                 result_text = str(event.get("result") or "")
                 if event.get("is_error"):
                     errors = str(event.get("errors") or "")
@@ -384,13 +527,13 @@ class ClaudeBridge:
                 new_id = event.get("session_id")
                 if isinstance(new_id, str) and SESSION_ID_RE.match(new_id) and new_id != self._session_id:
                     self._save_session_id(new_id)
-                # Sans streaming (aucun delta), on retombe sur le texte final.
-                tail = _flush(buf if got_delta else result_text)
                 if not tail and not emitted:
                     raise BridgeError("Claude a renvoyé une réponse vide")
                 for sentence in tail:
                     yield sentence
                 return
+        finally:
+            p.turn_q = None
 
     async def ask_stream(self, text: str) -> AsyncIterator[str]:
         """Envoie `text` a Claude Code et yield la reponse phrase par phrase, au fil de l'eau.
@@ -438,6 +581,15 @@ BRIDGES: dict[str, ClaudeBridge] = {
         cwd=PC_WORKDIR,
         env=_pc_env,
     ),
+    "control": ClaudeBridge(  # MODIFIÉ
+        label="Contrôle",  # MODIFIÉ
+        configured=PC_CLAUDE_BIN is not None,  # MODIFIÉ
+        not_configured_msg="Claude Code introuvable sur ce PC (PC_CLAUDE_BIN dans .env)",  # MODIFIÉ
+        argv=_control_argv,  # MODIFIÉ
+        session_file=BASE_DIR / "control_session.json",  # MODIFIÉ
+        cwd=PC_WORKDIR,  # MODIFIÉ
+        env=_pc_env,  # MODIFIÉ
+    ),  # MODIFIÉ
     "vps": ClaudeBridge(
         label="VPS",
         configured=bool(VPS_HOST),

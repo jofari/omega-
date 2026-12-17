@@ -60,6 +60,8 @@ body {
   left: var(--edge);
   display: flex;
   gap: 4px;
+  flex-wrap: wrap; /* MODIFIÉ : 3 boutons, repli propre sur écran étroit */
+  max-width: calc(100vw - 2 * var(--edge)); /* MODIFIÉ */
   padding: 6px;
   border: 1px solid var(--line);
   border-radius: 14px;
@@ -215,6 +217,8 @@ kbd {
 .exchange p { margin: 0; word-break: break-word; }
 .exchange p:empty { display: none; }
 .you { font: 12px var(--mono); letter-spacing: 0.04em; color: var(--dim); }
+.you.action { color: var(--accent-light); } /* MODIFIÉ */
+.you.action::before { content: "\25B6\00a0"; } /* MODIFIÉ */
 .reply { margin-top: 6px !important; font-size: 15px; }
 
 @media (max-width: 720px) {

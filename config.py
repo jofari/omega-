@@ -57,6 +57,11 @@ PC_WORKDIR = _env("PC_WORKDIR", str(Path.home()))
 # Vide = on ne passe pas --permission-mode : les reglages ~/.claude du PC s'appliquent.
 PC_PERMISSION_MODE = _env("PC_PERMISSION_MODE")
 
+# --- Mode Controle : raccourcis locaux + Claude Code PC « chef d'orchestre » ---  # MODIFIÉ
+CONTROL_PROMPT_FILE = BASE_DIR / "control_prompt.md"  # MODIFIÉ
+# Vide = meme mode que la cible PC.  # MODIFIÉ
+CONTROL_PERMISSION_MODE = _env("CONTROL_PERMISSION_MODE") or PC_PERMISSION_MODE  # MODIFIÉ
+
 VPS_HOST = _env("VPS_HOST")  # alias ~/.ssh/config ou IP ; vide = cible VPS desactivee
 # Chemin absolu obligatoire : ~/.local/bin n'est pas dans le PATH d'un SSH non interactif.
 VPS_CLAUDE_BIN = _env("VPS_CLAUDE_BIN", "/root/.local/bin/claude")

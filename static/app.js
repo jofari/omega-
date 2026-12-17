@@ -14,12 +14,14 @@ const SPEECH_LANG = "fr-FR";
 const TARGET_SAMPLE_RATE = 16000; // taux attendu par Whisper ; le backend reechantillonne sinon
 const FALLBACK_BUFFER_SIZE = 4096;
 const SILENCE_RMS_THRESHOLD = 0.015; // en dessous : silence (PCM float, -1..1)
-const SILENCE_STOP_MS = 1200; // silence apres la voix qui declenche l'envoi
+const SILENCE_STOP_MS = 3000; // silence apres la voix qui declenche l'envoi
 const NO_VOICE_TIMEOUT_MS = 8000; // aucune voix detectee : on abandonne
 const MAX_RECORD_MS = 30000; // plafond d'un enregistrement
 const STATUS_POLL_MS = 5000;
 const TARGET_STORAGE_KEY = "omega-target";
 const DEFAULT_TARGET = "pc";
+const TARGET_LABELS = { pc: "PC", vps: "VPS", control: "Contrôle" }; // MODIFIÉ
+const CONTROL_THINKING_LABEL = "Jarvis réfléchit…"; // MODIFIÉ
 const EMPTY_TEXT = "—";
 
 const SpeechRecognitionCtor = window.SpeechRecognition || window.webkitSpeechRecognition || null;
@@ -48,11 +50,12 @@ async function readJson(res) {
 
 // --- Cible Claude (PC / VPS), memorisee dans le navigateur --------------------------------
 
-let target = localStorage.getItem(TARGET_STORAGE_KEY) === "vps" ? "vps" : DEFAULT_TARGET;
-let targetsInfo = {}; // dernier /status : { pc: {label, configured, connected, plan}, vps: {...} }
+const storedTarget = localStorage.getItem(TARGET_STORAGE_KEY); // MODIFIÉ
+let target = Object.hasOwn(TARGET_LABELS, storedTarget) ? storedTarget : DEFAULT_TARGET; // MODIFIÉ
+let targetsInfo = {}; // dernier /status : { pc: {label, configured, connected, plan}, vps: {...}, control: {...} }
 
 function targetLabel() {
-  return target === "vps" ? "VPS" : "PC";
+  return TARGET_LABELS[target]; // MODIFIÉ
 }
 
 function renderTargets() {
@@ -82,7 +85,7 @@ const STATES = {
   idle: { label: () => `prêt — Claude ${targetLabel()}`, cls: "" },
   listening: { label: () => "j'écoute…", cls: "listening" },
   transcribing: { label: () => "je transcris…", cls: "busy" },
-  thinking: { label: () => `Claude ${targetLabel()} réfléchit…`, cls: "busy" },
+  thinking: { label: () => (target === "control" ? CONTROL_THINKING_LABEL : `Claude ${targetLabel()} réfléchit…`), cls: "busy" }, // MODIFIÉ
   speaking: { label: () => "je réponds…", cls: "speaking" },
   error: { label: () => "erreur", cls: "error" },
 };
@@ -103,6 +106,7 @@ function showExchange() {
 
 // Efface transcription et reponse de l'ecran et libere l'audio ; aucun historique.
 function clearExchange() {
+  lastUserEl.classList.remove("action"); // MODIFIÉ
   lastUserEl.textContent = "";
   lastReplyEl.textContent = "";
   showExchange();
@@ -281,6 +285,10 @@ function handleChatEvent(ex, line) {
   }
   if (evt.type === "sentence" && typeof evt.text === "string" && evt.text.trim()) {
     enqueueSentence(ex, evt.text.trim());
+  } else if (evt.type === "action" && typeof evt.label === "string" && typeof evt.heard === "string") { // MODIFIÉ
+    lastUserEl.textContent = `« ${evt.heard} » → ${evt.label}`; // MODIFIÉ
+    lastUserEl.classList.add("action"); // MODIFIÉ
+    showExchange(); // MODIFIÉ
   } else if (evt.type === "error") {
     throw new Error(evt.error || "erreur Claude");
   }
@@ -309,6 +317,7 @@ async function runChat(text) {
   cancelExchange(exchange);
   const ex = createExchange();
   exchange = ex;
+  lastUserEl.classList.remove("action"); // MODIFIÉ
   lastUserEl.textContent = text;
   lastReplyEl.textContent = "";
   showExchange();
@@ -362,59 +371,117 @@ function submitText(text) {
 }
 
 function startSpeechListening(session) {
-  const rec = new SpeechRecognitionCtor();
-  rec.lang = SPEECH_LANG;
-  rec.interimResults = true;
-  rec.continuous = false;
-  rec.maxAlternatives = 1;
   const live = () => session === listenSession;
-  let heard = "";
-  let sent = false;
+  let base = ""; // texte des passes de reconnaissance deja terminees (Chrome/Edge peut couper seul)
+  let current = ""; // texte de la passe en cours
+  let rec = null;
+  let silenceTimer = null;
+  let stopping = false; // arret voulu (manuel ou minuteur) : onend envoie au lieu de relancer
   let failed = false;
+  let sent = false;
 
-  const send = (text) => {
+  const fullText = () => `${base} ${current}`.trim();
+  const clearSilence = () => {
+    if (silenceTimer) clearTimeout(silenceTimer);
+    silenceTimer = null;
+  };
+  const armSilence = (ms) => {
+    clearSilence();
+    silenceTimer = setTimeout(requestStop, ms);
+  };
+  const send = () => {
     if (sent) return;
     sent = true;
-    submitText(text);
+    clearSilence();
+    submitText(fullText());
   };
-
-  rec.onresult = (e) => {
-    if (!live() || sent) return;
-    let text = "";
-    for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
-    heard = text;
-    lastUserEl.textContent = text;
-    showExchange();
-    if (e.results[e.results.length - 1].isFinal) send(text);
-  };
-  rec.onerror = (e) => {
-    if (!live()) return;
-    if (e.error === "no-speech" || e.error === "aborted") return; // onend repasse en idle
-    failed = true;
-    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-      showError("micro refusé : autorise le micro pour ce site dans le navigateur");
-    } else if (e.error === "network") {
-      showError("reconnaissance vocale indisponible : pas de connexion au service en ligne");
-    } else {
-      showError(`reconnaissance vocale : ${e.error}`);
+  function requestStop() {
+    if (stopping) return;
+    stopping = true;
+    clearSilence();
+    try {
+      rec.stop(); // onend declenche l'envoi du texte cumule
+    } catch (err) {
+      console.error(err);
+      send();
     }
-  };
-  rec.onend = () => {
-    if (!live()) return;
-    listener = null;
-    if (sent || failed) return;
-    if (heard.trim()) send(heard); // fin sans resultat final mais avec du texte
-    else setState("idle");
-  };
+  }
 
-  listener = { stop: () => rec.stop(), abort: () => rec.abort() };
+  function begin() {
+    rec = new SpeechRecognitionCtor();
+    rec.lang = SPEECH_LANG;
+    rec.interimResults = true;
+    rec.continuous = true; // plusieurs phrases : seul le minuteur de silence decide de la fin
+    rec.maxAlternatives = 1;
+    current = "";
+    rec.onresult = (e) => {
+      if (!live() || sent) return;
+      let text = "";
+      for (let i = 0; i < e.results.length; i++) text += e.results[i][0].transcript;
+      current = text;
+      lastUserEl.classList.remove("action"); // MODIFIÉ
+      lastUserEl.textContent = fullText();
+      showExchange();
+      if (!stopping) armSilence(SILENCE_STOP_MS);
+    };
+    rec.onerror = (e) => {
+      if (!live()) return;
+      if (e.error === "no-speech" || e.error === "aborted") return; // onend decide
+      failed = true;
+      if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+        showError("micro refusé : autorise le micro pour ce site dans le navigateur");
+      } else if (e.error === "network") {
+        showError("reconnaissance vocale indisponible : pas de connexion au service en ligne");
+      } else {
+        showError(`reconnaissance vocale : ${e.error}`);
+      }
+    };
+    rec.onend = () => {
+      if (!live()) return;
+      base = fullText();
+      current = "";
+      if (failed) {
+        listener = null;
+        return;
+      }
+      if (!stopping) {
+        // Coupure spontanee du navigateur : on relance sans perdre le texte deja cumule.
+        try {
+          begin();
+          rec.start();
+          return;
+        } catch (err) {
+          console.error(err);
+        }
+      }
+      listener = null;
+      if (base) send();
+      else setState("idle");
+    };
+  }
+
+  begin();
+  listener = {
+    stop: requestStop,
+    abort: () => {
+      stopping = true;
+      sent = true;
+      clearSilence();
+      try {
+        rec.abort();
+      } catch (err) {
+        console.error(err);
+      }
+    },
+  };
   try {
     rec.start();
   } catch (err) {
     listener = null;
     console.error(err);
-    showError("reconnaissance vocale impossible : " + (err.message || err));
+    return;
   }
+  armSilence(NO_VOICE_TIMEOUT_MS); // rien entendu au bout de 8 s : on abandonne
 }
 
 // --- Fallback : capture PCM brut -> WAV -> /stt, arret auto sur silence --------------------
@@ -680,6 +747,78 @@ document.addEventListener("keydown", (e) => {
 document.addEventListener("keyup", (e) => {
   if (e.code === "Space" && !isTypingTarget(e.target)) e.preventDefault();
 });
+
+// --- Raccourci global Ctrl+Alt+V : le serveur (hotkey.py) nous previent par long-poll ------
+
+async function hotkeyLoop() {
+  let seq = -1;
+  for (;;) {
+    try {
+      const res = await apiFetch(`/hotkey/wait?since=${seq}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const next = (await res.json()).seq;
+      if (seq >= 0 && next > seq) onTalkClick();
+      seq = next;
+    } catch (err) {
+      await new Promise((r) => setTimeout(r, 2000)); // serveur coupe : on retente
+    }
+  }
+}
+hotkeyLoop();
+
+// --- Messages spontanes de Claude (bridge.py -> /spontaneous/wait), lus a voix haute ----------
+
+let spontaneousEx = null; // echange a la volee, reutilise tant que sa lecture n'est pas finie
+
+async function receiveSpontaneous(texts) {
+  // Une reponse a Jonas deja en lecture (flux termine) : on attend la fin, sans rien couper.
+  while (exchange && !exchange.cancelled && exchange.streamDone && exchange !== spontaneousEx) {
+    await new Promise((r) => setTimeout(r, 300));
+  }
+  let ex = null;
+  if (exchange && !exchange.cancelled) {
+    if (exchange !== spontaneousEx || !exchange.finished) ex = exchange; // on met en file
+  }
+  if (!ex) {
+    ex = createExchange();
+    ex.streamDone = true; // pas de flux : la lecture s'arrete quand la file est vide
+    spontaneousEx = ex;
+    exchange = ex;
+    lastUserEl.classList.remove("action");
+    lastUserEl.textContent = "Message de Claude";
+    lastReplyEl.textContent = "";
+    setState("thinking");
+    playLoop(ex).then(() => {
+      ex.finished = true;
+      if (ex.cancelled || exchange !== ex) return;
+      exchange = null;
+      if (ex.items.length && !ex.played) {
+        showError(ex.lastTtsError || "synthese vocale impossible");
+        return;
+      }
+      clearExchange();
+      setState("idle");
+    });
+  }
+  for (const text of texts) enqueueSentence(ex, text);
+}
+
+async function spontaneousLoop() {
+  let seq = -1;
+  for (;;) {
+    try {
+      const res = await apiFetch(`/spontaneous/wait?since=${seq}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      seq = data.seq;
+      const texts = (data.sentences || []).map((s) => String(s.text || "").trim()).filter(Boolean);
+      if (texts.length) await receiveSpontaneous(texts);
+    } catch (err) {
+      await new Promise((r) => setTimeout(r, 2000)); // serveur coupe : on retente
+    }
+  }
+}
+spontaneousLoop();
 
 // --- Etat des cibles et abonnement ------------------------------------------------------------
 
